@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { canvasGradeMatches, isAmbiguousCanvasPublishError } from '../server/utils/canvasGradePublishState.js'
 import assert from 'node:assert/strict'
 import {
   CANVAS_AI_RESULT_SCHEMA,
@@ -128,4 +129,22 @@ test('does not retry an OpenAI refusal', async () => {
       output: [{ type: 'message', status: 'completed', content: [{ type: 'refusal', refusal: 'Cannot grade this request.' }] }],
     }),
   }), (error) => error.retryable === false && /refused/i.test(error.message))
+})
+
+
+test('treats network failures, timeouts, and Canvas 5xx responses as uncertain publish outcomes', () => {
+  assert.equal(isAmbiguousCanvasPublishError(new Error('socket hang up')), true)
+  assert.equal(isAmbiguousCanvasPublishError({ name: 'AbortError' }), true)
+  assert.equal(isAmbiguousCanvasPublishError({ name: 'TimeoutError' }), true)
+  assert.equal(isAmbiguousCanvasPublishError({ statusCode: 408 }), true)
+  assert.equal(isAmbiguousCanvasPublishError({ statusCode: 503 }), true)
+  assert.equal(isAmbiguousCanvasPublishError({ statusCode: 429 }), false)
+  assert.equal(isAmbiguousCanvasPublishError({ statusCode: 400 }), false)
+})
+
+test('compares reconciled Canvas grades numerically or as letter grades', () => {
+  assert.equal(canvasGradeMatches(8, '8.0'), true)
+  assert.equal(canvasGradeMatches('A-', ' a- '), true)
+  assert.equal(canvasGradeMatches(8, 7), false)
+  assert.equal(canvasGradeMatches(null, null), false)
 })

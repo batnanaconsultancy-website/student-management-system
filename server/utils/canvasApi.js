@@ -1,4 +1,7 @@
 // server/utils/canvasApi.js
+
+// Keep grade operations bounded so stale publication leases can be recovered.
+const CANVAS_GRADE_REQUEST_TIMEOUT_MS = 45_000
 //
 // Thin wrapper around the Canvas (Instructure) REST API v1, used only by
 // server/api/admin/canvas/*. Talks to Canvas using ONE shared instructor
@@ -223,6 +226,31 @@ export async function downloadCanvasAttachment(fileUrl) {
 }
 
 /**
+ * Reads the current Canvas submission grade so an interrupted publish can
+ * be reconciled before a second grade PUT is attempted.
+ */
+export async function getCanvasSubmissionGrade(courseId, assignmentId, canvasUserId) {
+  const cfg = getConfig()
+  assertConfigured(cfg)
+  const response = await fetch(
+    `https://${cfg.domain}/api/v1/courses/${courseId}/assignments/${assignmentId}/submissions/${canvasUserId}`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${cfg.token}` },
+      signal: AbortSignal.timeout(CANVAS_GRADE_REQUEST_TIMEOUT_MS),
+    },
+  )
+
+  if (!response.ok) {
+    const message = await response.text().catch(() => '')
+    const error = new Error(`Could not reconcile Canvas grade (${response.status}): ${message.slice(0, 300)}`)
+    error.statusCode = response.status
+    throw error
+  }
+  return response.json()
+}
+
+/**
  * Publishes an Examiner-approved score to Canvas. This is called only
  * from the explicit Examiner publish action, never by the AI worker.
  */
@@ -242,6 +270,7 @@ export async function publishCanvasGrade(courseId, assignmentId, canvasUserId, p
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body,
+      signal: AbortSignal.timeout(CANVAS_GRADE_REQUEST_TIMEOUT_MS),
     },
   )
 

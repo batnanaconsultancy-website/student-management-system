@@ -8,7 +8,14 @@ export default defineEventHandler(async (event) => {
   const { attempt, scope } = await requireCanvasAssessmentAttempt(event, supabase, attemptId)
   const service = await serverSupabaseServiceRole(event)
 
-  const [courseResult, assignmentResult, rubricResult, jobsResult, reviewResult] = await Promise.all([
+  const [
+    courseResult,
+    assignmentResult,
+    rubricResult,
+    jobsResult,
+    reviewResult,
+    approvedReviewResult,
+  ] = await Promise.all([
     supabase.from('canvas_courses').select('name, course_code')
       .eq('canvas_course_id', attempt.canvas_course_id).maybeSingle(),
     supabase.from('canvas_assignments').select('name, points_possible, due_at')
@@ -22,16 +29,31 @@ export default defineEventHandler(async (event) => {
       .eq('submission_attempt_id', attempt.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
     service.from('canvas_examiner_reviews').select('id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, approved_at, created_at')
       .eq('submission_attempt_id', attempt.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    service.from('canvas_examiner_reviews')
+      .select('id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, approved_at, created_at')
+      .eq('submission_attempt_id', attempt.id)
+      .eq('status', 'approved')
+      .order('approved_at', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
   ])
-  for (const result of [courseResult, assignmentResult, rubricResult, jobsResult, reviewResult]) {
+  for (const result of [
+    courseResult,
+    assignmentResult,
+    rubricResult,
+    jobsResult,
+    reviewResult,
+    approvedReviewResult,
+  ]) {
     if (result.error) throw createError({ statusCode: 500, statusMessage: result.error.message })
   }
 
   let latestPublishJob = null
-  if (reviewResult.data?.id) {
+  if (approvedReviewResult.data?.id) {
     const { data, error } = await service.from('canvas_grade_publish_jobs')
-      .select('id, status, last_error, created_at')
-      .eq('review_id', reviewResult.data.id)
+      .select('id, status, last_error, created_at, audit_logged_at, audit_error')
+      .eq('review_id', approvedReviewResult.data.id)
       .order('created_at', { ascending: false }).limit(1).maybeSingle()
     if (error) throw createError({ statusCode: 500, statusMessage: error.message })
     latestPublishJob = data
@@ -68,6 +90,7 @@ export default defineEventHandler(async (event) => {
       latestJob: jobsResult.data || null,
       latestResult,
       latestReview: reviewResult.data || null,
+      latestApprovedReview: approvedReviewResult.data || null,
       latestPublishJob,
     },
   }

@@ -330,11 +330,19 @@ CREATE TRIGGER canvas_approved_review_immutable
   FOR EACH ROW EXECUTE FUNCTION public.prevent_canvas_approved_review_mutation();
 
 
+-- Make Canvas publication audit writes safe to retry.
+-- NULL keys preserve the behavior of existing audit_log callers.
+ALTER TABLE public.audit_log
+  ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_log_idempotency_key
+  ON public.audit_log(idempotency_key);
+
 CREATE TABLE IF NOT EXISTS public.canvas_grade_publish_jobs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   review_id UUID NOT NULL REFERENCES public.canvas_examiner_reviews(id),
   status TEXT NOT NULL DEFAULT 'queued'
-    CHECK (status IN ('queued', 'processing', 'published', 'failed', 'cancelled')),
+    CHECK (status IN ('queued', 'processing', 'reconciliation_required', 'published', 'failed', 'cancelled')),
   requested_by TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,
@@ -343,14 +351,25 @@ CREATE TABLE IF NOT EXISTS public.canvas_grade_publish_jobs (
   locked_by TEXT,
   last_error TEXT,
   canvas_grade_response JSONB,
+  audit_logged_at TIMESTAMPTZ,
+  audit_error TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE public.canvas_grade_publish_jobs
+  ADD COLUMN IF NOT EXISTS audit_logged_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS audit_error TEXT;
+ALTER TABLE public.canvas_grade_publish_jobs
+  DROP CONSTRAINT IF EXISTS canvas_grade_publish_jobs_status_check;
+ALTER TABLE public.canvas_grade_publish_jobs
+  ADD CONSTRAINT canvas_grade_publish_jobs_status_check
+  CHECK (status IN ('queued', 'processing', 'reconciliation_required', 'published', 'failed', 'cancelled'));
 CREATE INDEX IF NOT EXISTS idx_canvas_grade_publish_jobs_queue
   ON public.canvas_grade_publish_jobs(status, available_at, created_at);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_canvas_grade_publish_jobs_one_active_per_review
+DROP INDEX IF EXISTS public.idx_canvas_grade_publish_jobs_one_active_per_review;
+CREATE UNIQUE INDEX idx_canvas_grade_publish_jobs_one_active_per_review
   ON public.canvas_grade_publish_jobs(review_id)
-  WHERE status IN ('queued', 'processing', 'published');
+  WHERE status IN ('queued', 'processing', 'reconciliation_required', 'published');
 
 -- Scope authorization is independent of Final Project assignment links.
 CREATE OR REPLACE FUNCTION public.can_access_canvas_assessment_scope(p_scope TEXT)
@@ -621,3 +640,456 @@ GRANT ALL ON public.canvas_assessment_courses,
   public.canvas_grade_publish_jobs TO service_role;
 GRANT EXECUTE ON FUNCTION public.can_access_canvas_assessment_scope(TEXT) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.can_access_canvas_assessment_item(TEXT, BIGINT, BIGINT) TO authenticated, service_role;
+
+
+-- CANVAS AI GRADER TABLE AND FUNCTION PRIVILEGE HARDENING
+-- Browser sessions are read-only. All mutations use server-side APIs
+-- with service_role. RLS does not protect tables against TRUNCATE.
+REVOKE ALL PRIVILEGES ON TABLE
+  public.canvas_assessment_courses,
+  public.canvas_assessment_assignments,
+  public.canvas_assessment_config_audit,
+  public.canvas_assessment_examiners,
+  public.canvas_submission_attempts,
+  public.canvas_assignment_rubric_versions,
+  public.canvas_sync_jobs,
+  public.canvas_ai_grading_jobs,
+  public.canvas_ai_grading_results,
+  public.canvas_examiner_reviews,
+  public.canvas_grade_publish_jobs
+FROM PUBLIC, anon, authenticated;
+
+GRANT SELECT ON TABLE
+  public.canvas_assessment_courses,
+  public.canvas_assessment_assignments,
+  public.canvas_assessment_config_audit,
+  public.canvas_assessment_examiners,
+  public.canvas_submission_attempts,
+  public.canvas_assignment_rubric_versions,
+  public.canvas_ai_grading_jobs,
+  public.canvas_ai_grading_results,
+  public.canvas_examiner_reviews
+TO authenticated;
+
+REVOKE ALL ON FUNCTION public.can_access_canvas_assessment_scope(TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.can_access_canvas_assessment_scope(TEXT)
+  TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.can_access_canvas_assessment_item(TEXT, BIGINT, BIGINT)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.can_access_canvas_assessment_item(TEXT, BIGINT, BIGINT)
+  TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.prevent_canvas_approved_review_mutation()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+
+
+
+-- CANVAS EXAMINER APPROVAL/PUBLICATION CONCURRENCY RPCS
+-- Both RPCs use the same transaction-level advisory lock per attempt.
+
+CREATE OR REPLACE FUNCTION public.create_canvas_examiner_review(
+  p_grading_result_id UUID,
+  p_submission_attempt_id UUID,
+  p_examiner_id UUID,
+  p_status TEXT,
+  p_review_score NUMERIC,
+  p_review_grade TEXT,
+  p_examiner_feedback TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_attempt public.canvas_submission_attempts%ROWTYPE;
+  v_result public.canvas_ai_grading_results%ROWTYPE;
+  v_job public.canvas_ai_grading_jobs%ROWTYPE;
+  v_review public.canvas_examiner_reviews%ROWTYPE;
+  v_maximum NUMERIC;
+BEGIN
+  IF p_status IS NULL OR p_status NOT IN ('draft', 'approved') THEN
+    RAISE EXCEPTION 'Invalid Examiner review status.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_review_score IS NOT NULL
+     AND (p_review_score < 0 OR p_review_score::TEXT IN ('NaN', 'Infinity', '-Infinity')) THEN
+    RAISE EXCEPTION 'Review score must be a finite non-negative number.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF p_status = 'approved'
+     AND p_review_score IS NULL
+     AND NULLIF(BTRIM(p_review_grade), '') IS NULL THEN
+    RAISE EXCEPTION 'An approved review requires a score or grade.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(p_submission_attempt_id::TEXT, 0)
+  );
+
+  SELECT *
+  INTO v_attempt
+  FROM public.canvas_submission_attempts
+  WHERE id = p_submission_attempt_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Submission attempt not found.'
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.examiners e
+    JOIN public.faculty f
+      ON LOWER(BTRIM(f.email)) = LOWER(BTRIM(e.email))
+    JOIN public.canvas_assessment_examiners ae
+      ON ae.examiner_id = e.id
+    JOIN public.canvas_assessment_courses ac
+      ON ac.scope = ae.scope
+     AND ac.canvas_course_id = v_attempt.canvas_course_id
+     AND ac.is_enabled = TRUE
+    JOIN public.canvas_assessment_assignments aa
+      ON aa.scope = ae.scope
+     AND aa.canvas_course_id = v_attempt.canvas_course_id
+     AND aa.canvas_assignment_id = v_attempt.canvas_assignment_id
+     AND aa.is_assessment = TRUE
+    WHERE e.id = p_examiner_id
+      AND e.is_active = TRUE
+      AND f.is_active = TRUE
+      AND f.staff_type = 'teaching'
+  ) THEN
+    RAISE EXCEPTION
+      'Examiner is not active or is not authorized for this assessment item.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  SELECT *
+  INTO v_result
+  FROM public.canvas_ai_grading_results
+  WHERE id = p_grading_result_id
+    AND submission_attempt_id = p_submission_attempt_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'AI grading result does not belong to this attempt.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  SELECT *
+  INTO v_job
+  FROM public.canvas_ai_grading_jobs
+  WHERE id = v_result.job_id
+    AND submission_attempt_id = p_submission_attempt_id
+    AND status = 'completed';
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'AI grading job must be completed before review.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF p_review_score IS NOT NULL THEN
+    SELECT points_possible
+    INTO v_maximum
+    FROM public.canvas_assignments
+    WHERE canvas_course_id = v_attempt.canvas_course_id
+      AND canvas_assignment_id = v_attempt.canvas_assignment_id;
+
+    IF NOT FOUND OR v_maximum IS NULL OR v_maximum < 0 THEN
+      RAISE EXCEPTION 'Canvas assignment maximum score is unavailable.'
+        USING ERRCODE = '55000';
+    END IF;
+
+    IF p_review_score > v_maximum THEN
+      RAISE EXCEPTION 'Review score exceeds the Canvas assignment maximum.'
+        USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  IF p_status = 'approved' AND EXISTS (
+    SELECT 1
+    FROM public.canvas_grade_publish_jobs j
+    JOIN public.canvas_examiner_reviews r ON r.id = j.review_id
+    WHERE r.submission_attempt_id = p_submission_attempt_id
+      AND j.status IN (
+        'queued',
+        'processing',
+        'reconciliation_required'
+      )
+  ) THEN
+    RAISE EXCEPTION
+      'An unresolved Canvas publication exists for this submission attempt.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  INSERT INTO public.canvas_examiner_reviews (
+    grading_result_id,
+    submission_attempt_id,
+    examiner_id,
+    status,
+    review_score,
+    review_grade,
+    approved_score,
+    approved_grade,
+    examiner_feedback,
+    approved_at
+  )
+  VALUES (
+    p_grading_result_id,
+    p_submission_attempt_id,
+    p_examiner_id,
+    p_status,
+    p_review_score,
+    NULLIF(BTRIM(p_review_grade), ''),
+    CASE WHEN p_status = 'approved' THEN p_review_score ELSE NULL END,
+    CASE WHEN p_status = 'approved'
+      THEN NULLIF(BTRIM(p_review_grade), '')
+      ELSE NULL
+    END,
+    p_examiner_feedback,
+    CASE WHEN p_status = 'approved' THEN NOW() ELSE NULL END
+  )
+  RETURNING * INTO v_review;
+
+  RETURN jsonb_build_object('review', to_jsonb(v_review));
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_canvas_examiner_review(
+  UUID, UUID, UUID, TEXT, NUMERIC, TEXT, TEXT
+) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.create_canvas_examiner_review(
+  UUID, UUID, UUID, TEXT, NUMERIC, TEXT, TEXT
+) TO service_role;
+
+
+CREATE OR REPLACE FUNCTION public.begin_canvas_grade_publish(
+  p_submission_attempt_id UUID,
+  p_review_id UUID,
+  p_examiner_id UUID,
+  p_requested_by TEXT,
+  p_locked_by TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_attempt public.canvas_submission_attempts%ROWTYPE;
+  v_review public.canvas_examiner_reviews%ROWTYPE;
+  v_latest_review_id UUID;
+  v_job public.canvas_grade_publish_jobs%ROWTYPE;
+BEGIN
+  IF NULLIF(BTRIM(p_requested_by), '') IS NULL
+     OR NULLIF(BTRIM(p_locked_by), '') IS NULL THEN
+    RAISE EXCEPTION 'Publication requester and lock owner are required.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(p_submission_attempt_id::TEXT, 0)
+  );
+
+  SELECT *
+  INTO v_attempt
+  FROM public.canvas_submission_attempts
+  WHERE id = p_submission_attempt_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Submission attempt not found.'
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.examiners e
+    JOIN public.faculty f
+      ON LOWER(BTRIM(f.email)) = LOWER(BTRIM(e.email))
+    JOIN public.canvas_assessment_examiners ae
+      ON ae.examiner_id = e.id
+    JOIN public.canvas_assessment_courses ac
+      ON ac.scope = ae.scope
+     AND ac.canvas_course_id = v_attempt.canvas_course_id
+     AND ac.is_enabled = TRUE
+    JOIN public.canvas_assessment_assignments aa
+      ON aa.scope = ae.scope
+     AND aa.canvas_course_id = v_attempt.canvas_course_id
+     AND aa.canvas_assignment_id = v_attempt.canvas_assignment_id
+     AND aa.is_assessment = TRUE
+    WHERE e.id = p_examiner_id
+      AND e.is_active = TRUE
+      AND f.is_active = TRUE
+      AND f.staff_type = 'teaching'
+      AND LOWER(BTRIM(e.email)) = LOWER(BTRIM(p_requested_by))
+  ) THEN
+    RAISE EXCEPTION
+      'Examiner is not active or is not authorized to publish this assessment item.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  SELECT *
+  INTO v_review
+  FROM public.canvas_examiner_reviews
+  WHERE id = p_review_id
+    AND submission_attempt_id = p_submission_attempt_id
+    AND status = 'approved';
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Only an approved review for this attempt can be published.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  SELECT id
+  INTO v_latest_review_id
+  FROM public.canvas_examiner_reviews
+  WHERE submission_attempt_id = p_submission_attempt_id
+    AND status = 'approved'
+  ORDER BY approved_at DESC NULLS LAST, created_at DESC, id DESC
+  LIMIT 1;
+
+  IF v_latest_review_id IS DISTINCT FROM p_review_id THEN
+    RAISE EXCEPTION
+      'This approval has been superseded by a newer Examiner approval.'
+      USING ERRCODE = '55000';
+  END IF;
+
+  SELECT j.*
+  INTO v_job
+  FROM public.canvas_grade_publish_jobs j
+  JOIN public.canvas_examiner_reviews r ON r.id = j.review_id
+  WHERE r.submission_attempt_id = p_submission_attempt_id
+    AND j.status IN (
+      'queued',
+      'processing',
+      'reconciliation_required'
+    )
+  ORDER BY j.created_at DESC, j.id DESC
+  LIMIT 1;
+
+  IF FOUND THEN
+    IF v_job.review_id <> p_review_id THEN
+      RAISE EXCEPTION
+        'Another Examiner review has an unresolved publication for this attempt.'
+        USING ERRCODE = '55000';
+    END IF;
+
+    RETURN jsonb_build_object(
+      'job', to_jsonb(v_job),
+      'created', FALSE
+    );
+  END IF;
+
+  SELECT *
+  INTO v_job
+  FROM public.canvas_grade_publish_jobs
+  WHERE review_id = p_review_id
+    AND status = 'published'
+  ORDER BY created_at DESC, id DESC
+  LIMIT 1;
+
+  IF FOUND THEN
+    RETURN jsonb_build_object(
+      'job', to_jsonb(v_job),
+      'created', FALSE
+    );
+  END IF;
+
+  INSERT INTO public.canvas_grade_publish_jobs (
+    review_id,
+    status,
+    requested_by,
+    attempts,
+    locked_at,
+    locked_by
+  )
+  VALUES (
+    p_review_id,
+    'processing',
+    p_requested_by,
+    1,
+    NOW(),
+    p_locked_by
+  )
+  RETURNING * INTO v_job;
+
+  RETURN jsonb_build_object(
+    'job', to_jsonb(v_job),
+    'created', TRUE
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.begin_canvas_grade_publish(
+  UUID, UUID, UUID, TEXT, TEXT
+) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.begin_canvas_grade_publish(
+  UUID, UUID, UUID, TEXT, TEXT
+) TO service_role;
+
+
+-- Atomically claim a stale or uncertain publication before checking Canvas.
+-- The unique locked_by value fences all subsequent application state updates.
+CREATE OR REPLACE FUNCTION public.claim_canvas_grade_publish_reconciliation(
+  p_job_id UUID,
+  p_locked_by TEXT,
+  p_stale_before TIMESTAMPTZ
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_job public.canvas_grade_publish_jobs%ROWTYPE;
+BEGIN
+  IF p_job_id IS NULL
+     OR NULLIF(BTRIM(p_locked_by), '') IS NULL
+     OR p_stale_before IS NULL THEN
+    RAISE EXCEPTION 'Publication job, lock owner, and stale cutoff are required.'
+      USING ERRCODE = '22023';
+  END IF;
+
+  UPDATE public.canvas_grade_publish_jobs
+  SET
+    status = 'processing',
+    attempts = attempts + 1,
+    locked_at = NOW(),
+    locked_by = p_locked_by,
+    last_error = NULL,
+    updated_at = NOW()
+  WHERE id = p_job_id
+    AND attempts < max_attempts
+    AND (
+      status = 'reconciliation_required'
+      OR (
+        status IN ('queued', 'processing')
+        AND (locked_at IS NULL OR locked_at < p_stale_before)
+      )
+    )
+  RETURNING * INTO v_job;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('job', NULL, 'claimed', FALSE);
+  END IF;
+
+  RETURN jsonb_build_object(
+    'job', to_jsonb(v_job),
+    'claimed', TRUE
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_canvas_grade_publish_reconciliation(
+  UUID, TEXT, TIMESTAMPTZ
+) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.claim_canvas_grade_publish_reconciliation(
+  UUID, TEXT, TIMESTAMPTZ
+) TO service_role;

@@ -20,9 +20,25 @@ async function loadAssessment() {
   try {
     const response: any = await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}`)
     assessment.value = response?.data || null
-    approvedScore.value = assessment.value?.latestReview?.review_score ?? assessment.value?.latestReview?.approved_score ?? assessment.value?.latestResult?.suggested_score ?? null
-    approvedGrade.value = assessment.value?.latestReview?.review_grade ?? assessment.value?.latestReview?.approved_grade ?? assessment.value?.latestResult?.suggested_grade ?? ''
-    examinerFeedback.value = assessment.value?.latestReview?.examiner_feedback ?? assessment.value?.latestResult?.overall_feedback ?? ''
+    approvedScore.value =
+      assessment.value?.latestReview?.review_score ??
+      assessment.value?.latestReview?.approved_score ??
+      assessment.value?.latestApprovedReview?.approved_score ??
+      assessment.value?.latestResult?.suggested_score ??
+      null
+
+    approvedGrade.value =
+      assessment.value?.latestReview?.review_grade ??
+      assessment.value?.latestReview?.approved_grade ??
+      assessment.value?.latestApprovedReview?.approved_grade ??
+      assessment.value?.latestResult?.suggested_grade ??
+      ''
+
+    examinerFeedback.value =
+      assessment.value?.latestReview?.examiner_feedback ??
+      assessment.value?.latestApprovedReview?.examiner_feedback ??
+      assessment.value?.latestResult?.overall_feedback ??
+      ''
   } catch (error: any) {
     showError('Could not load Canvas assessment', error?.data?.statusMessage || error.message)
   } finally {
@@ -56,14 +72,23 @@ async function saveExaminerReview(status: 'draft' | 'approved') {
 }
 
 async function publishApprovedGrade() {
-  if (!assessment.value?.latestReview?.id) return
+  if (!assessment.value?.latestApprovedReview?.id) return
   publishing.value = true
   try {
-    await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}/publish`, {
+    const response: any = await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}/publish`, {
       method: 'POST',
-      body: { reviewId: assessment.value.latestReview.id },
+      body: { reviewId: assessment.value.latestApprovedReview.id },
     })
-    showSuccess('Grade published to Canvas', 'Canvas accepted the Examiner-approved grade.')
+
+    if (response?.auditPending) {
+      showSuccess(
+        'Grade published to Canvas',
+        'Canvas accepted the approved grade. The SIS audit record still needs reconciliation.',
+      )
+    } else {
+      showSuccess('Grade published to Canvas', 'Canvas accepted the Examiner-approved grade.')
+    }
+
     await loadAssessment()
   } catch (error: any) {
     showError('Could not publish grade', error?.data?.statusMessage || error.message)
@@ -222,50 +247,107 @@ onMounted(loadAssessment)
             {{ assessment.latestJob ? 'The request is waiting for the AI grading worker/provider.' : 'No AI suggestion has been generated for this attempt.' }}
           </p>
 
-          <div v-if="assessment.latestResult" class="border-t border-default mt-4 pt-4">
-            <div v-if="assessment.latestReview?.status === 'approved'" class="space-y-3">
+          <div class="border-t border-default mt-4 pt-4">
+            <div v-if="assessment.latestApprovedReview" class="space-y-3 mb-5">
               <div class="flex items-center justify-between gap-3">
                 <div>
-                  <p class="text-sm font-semibold text-highlighted">Examiner-approved grade</p>
-                  <p class="text-xs text-muted">Approved {{ formatDate(assessment.latestReview.approved_at) }}</p>
+                  <p class="text-sm font-semibold text-highlighted">Latest Examiner-approved grade</p>
+                  <p class="text-xs text-muted">
+                    Approved {{ formatDate(assessment.latestApprovedReview.approved_at) }}
+                  </p>
                 </div>
                 <UBadge color="success" variant="subtle">Approved</UBadge>
               </div>
-              <p class="text-lg font-semibold">{{ assessment.latestReview.approved_score ?? assessment.latestReview.approved_grade }}</p>
-              <p v-if="assessment.latestReview.examiner_feedback" class="text-sm text-muted whitespace-pre-wrap">{{ assessment.latestReview.examiner_feedback }}</p>
+
+              <p class="text-lg font-semibold">
+                {{ assessment.latestApprovedReview.approved_score ?? assessment.latestApprovedReview.approved_grade }}
+              </p>
+
+              <p v-if="assessment.latestApprovedReview.examiner_feedback" class="text-sm text-muted whitespace-pre-wrap">
+                {{ assessment.latestApprovedReview.examiner_feedback }}
+              </p>
+
               <div v-if="assessment.latestPublishJob?.status === 'published'" class="space-y-1">
                 <UBadge color="success" variant="subtle">Published to Canvas</UBadge>
-                <p class="text-xs text-muted">Published {{ formatDate(assessment.latestPublishJob.created_at) }}.</p>
+                <p class="text-xs text-muted">
+                  Publication job created {{ formatDate(assessment.latestPublishJob.created_at) }}.
+                </p>
+                <p v-if="assessment.latestPublishJob.audit_error" class="text-xs text-warning">
+                  Publication succeeded, but audit reconciliation is pending.
+                </p>
               </div>
+
               <div v-else class="space-y-1">
-                <UButton icon="i-lucide-upload" :loading="publishing" :disabled="['queued', 'processing'].includes(assessment.latestPublishJob?.status)" @click="publishApprovedGrade">
-                  Publish approved grade to Canvas
+                <UButton
+                  icon="i-lucide-upload"
+                  :loading="publishing"
+                  :disabled="['queued', 'processing'].includes(assessment.latestPublishJob?.status)"
+                  @click="publishApprovedGrade"
+                >
+                  Publish latest approved grade to Canvas
                 </UButton>
-                <p class="text-xs text-muted">Publishing is a separate, explicit action and will update the Canvas gradebook.</p>
-                <p v-if="assessment.latestPublishJob?.last_error" class="text-xs text-error">{{ assessment.latestPublishJob.last_error }}</p>
+                <p class="text-xs text-muted">
+                  Publishing is a separate, explicit action and updates the Canvas gradebook.
+                </p>
+                <p v-if="assessment.latestPublishJob?.last_error" class="text-xs text-error">
+                  {{ assessment.latestPublishJob.last_error }}
+                </p>
               </div>
             </div>
-            <div v-else class="space-y-3">
+
+            <div v-if="assessment.latestResult && assessment.latestReview?.status !== 'approved'" class="space-y-3 border-t border-default pt-4">
               <div>
                 <h4 class="text-sm font-semibold text-highlighted">Examiner decision</h4>
-                <p class="text-xs text-muted mt-1">Review the AI suggestion, adjust it, and save a draft or approve the final score.</p>
+                <p class="text-xs text-muted mt-1">
+                  Review the AI suggestion, adjust it, and save a draft or approve the final score.
+                </p>
               </div>
+
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <UFormField label="Approved score">
-                  <UInput v-model.number="approvedScore" type="number" min="0" :max="assessment.assignment?.points_possible ?? undefined" class="w-full" />
+                  <UInput
+                    v-model.number="approvedScore"
+                    type="number"
+                    min="0"
+                    :max="assessment.assignment?.points_possible ?? undefined"
+                    class="w-full"
+                  />
                 </UFormField>
+
                 <UFormField label="Grade (optional)">
                   <UInput v-model="approvedGrade" placeholder="e.g. A, Pass" class="w-full" />
                 </UFormField>
               </div>
+
               <UFormField label="Examiner feedback">
-                <UTextarea v-model="examinerFeedback" :rows="4" class="w-full" placeholder="Feedback for the student…" />
+                <UTextarea
+                  v-model="examinerFeedback"
+                  :rows="4"
+                  class="w-full"
+                  placeholder="Feedback for the student…"
+                />
               </UFormField>
+
               <div class="flex flex-wrap gap-2">
-                <UButton color="neutral" variant="outline" :loading="savingReview" @click="saveExaminerReview('draft')">Save draft</UButton>
-                <UButton :loading="savingReview" @click="saveExaminerReview('approved')">Approve final grade</UButton>
+                <UButton
+                  color="neutral"
+                  variant="outline"
+                  :loading="savingReview"
+                  @click="saveExaminerReview('draft')"
+                >
+                  Save draft
+                </UButton>
+                <UButton
+                  :loading="savingReview"
+                  @click="saveExaminerReview('approved')"
+                >
+                  Approve final grade
+                </UButton>
               </div>
-              <p class="text-xs text-muted">Approval does not publish the grade. Use the separate publish action after approval.</p>
+
+              <p class="text-xs text-muted">
+                Approval does not publish the grade. Use the separate publish action after approval.
+              </p>
             </div>
           </div>
         </UCard>
