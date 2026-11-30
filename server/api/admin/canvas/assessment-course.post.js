@@ -9,7 +9,12 @@ export default defineEventHandler(async (event) => {
   const body = await readBody(event)
   const scope = body?.scope
   const courseId = Number(body?.canvasCourseId)
-  const enabled = Boolean(body?.enabled)
+
+  if (typeof body?.enabled !== 'boolean') {
+    throw createError({ statusCode: 400, statusMessage: 'enabled must be a Boolean value.' })
+  }
+
+  const enabled = body.enabled
   assertCanvasAssessmentScope(scope)
   const existingMastersCourseIds = new Set([201, 328, 385, 421, 427, 432, 434, 443, 447, 548])
   if (scope === 'canvas_bachelor' && existingMastersCourseIds.has(courseId)) {
@@ -23,24 +28,30 @@ export default defineEventHandler(async (event) => {
   const { data: course, error: courseError } = await service
     .from('canvas_courses').select('canvas_course_id').eq('canvas_course_id', courseId).maybeSingle()
   if (courseError) throw createError({ statusCode: 500, statusMessage: courseError.message })
-  if (!course) throw createError({ statusCode: 404, statusMessage: 'Discover/sync this Canvas course before selecting it.' })
+  if (!course) {
+    throw createError({ statusCode: 404, statusMessage: 'Discover/sync this Canvas course before selecting it.' })
+  }
 
-  const { data: previous } = await service.from('canvas_assessment_courses')
-    .select('is_enabled').eq('scope', scope).eq('canvas_course_id', courseId).maybeSingle()
-
-  const { error } = await service.from('canvas_assessment_courses').upsert({
-    scope, canvas_course_id: courseId, is_enabled: enabled,
-    selected_by: user.email, selected_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  }, { onConflict: 'scope,canvas_course_id' })
-  if (error) throw createError({ statusCode: 500, statusMessage: error.message })
-
-  await service.from('canvas_assessment_config_audit').insert({
-    scope, canvas_course_id: courseId, actor_email: user.email,
-    action: enabled ? 'course_enabled' : 'course_disabled',
-    old_value: previous ? { is_enabled: previous.is_enabled } : null,
-    new_value: { is_enabled: enabled },
+  const { error: saveError } = await service.rpc('set_canvas_assessment_course', {
+    p_scope: scope,
+    p_canvas_course_id: courseId,
+    p_is_enabled: enabled,
+    p_actor_email: user.email,
   })
+  if (saveError) {
+    const rpcStatusByCode = {
+      '42501': 403,
+      '22023': 400,
+      'P0002': 404,
+      '23514': 409,
+    }
+    const statusCode = rpcStatusByCode[saveError.code] || 500
+
+    throw createError({
+      statusCode,
+      statusMessage: `Could not save course configuration and audit record: ${saveError.message}`,
+    })
+  }
 
   return { data: { scope, canvasCourseId: courseId, enabled } }
 })

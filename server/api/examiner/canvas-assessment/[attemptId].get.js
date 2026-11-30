@@ -1,6 +1,26 @@
+import { isCanvasEvidencePathForAttempt } from '~/server/utils/canvasEvidencePath'
 import { createError } from 'h3'
 import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/server'
 import { requireCanvasAssessmentAttempt } from '~/server/utils/canvasAssessmentAccess'
+
+function canvasDescriptionText(value) {
+  return String(value || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
 
 export default defineEventHandler(async (event) => {
   const supabase = await serverSupabaseClient(event)
@@ -18,7 +38,7 @@ export default defineEventHandler(async (event) => {
   ] = await Promise.all([
     supabase.from('canvas_courses').select('name, course_code')
       .eq('canvas_course_id', attempt.canvas_course_id).maybeSingle(),
-    supabase.from('canvas_assignments').select('name, points_possible, due_at')
+    supabase.from('canvas_assignments').select('name, description, points_possible, due_at')
       .eq('canvas_course_id', attempt.canvas_course_id)
       .eq('canvas_assignment_id', attempt.canvas_assignment_id).maybeSingle(),
     supabase.from('canvas_assignment_rubric_versions').select('id, version_hash, rubric, rubric_settings, captured_at')
@@ -62,7 +82,7 @@ export default defineEventHandler(async (event) => {
   let latestResult = null
   if (jobsResult.data?.id) {
     const { data, error } = await service.from('canvas_ai_grading_results')
-      .select('id, provider, model, rubric_version_id, suggested_score, suggested_grade, criterion_feedback, overall_feedback, rationale, created_at')
+      .select('id, provider, model, rubric_version_id, suggested_score, suggested_grade, criterion_feedback, overall_feedback, rationale, raw_response, created_at')
       .eq('job_id', jobsResult.data.id).order('created_at', { ascending: false }).limit(1).maybeSingle()
     if (error) throw createError({ statusCode: 500, statusMessage: error.message })
     latestResult = data
@@ -71,12 +91,22 @@ export default defineEventHandler(async (event) => {
   const attachments = []
   for (const file of attempt.attachments || []) {
     let downloadUrl = null
+    let downloadStatus = file.download_status
     if (file.storage_path && file.download_status === 'archived') {
-      const { data, error } = await service.storage.from('canvas-submission-evidence')
-        .createSignedUrl(file.storage_path, 300)
-      if (!error) downloadUrl = data?.signedUrl || null
+      if (!isCanvasEvidencePathForAttempt(file.storage_path, attempt)) {
+        downloadStatus = 'invalid_storage_path'
+      } else {
+        const { data, error } = await service.storage.from('canvas-submission-evidence')
+          .createSignedUrl(file.storage_path, 300)
+        if (!error) downloadUrl = data?.signedUrl || null
+        else downloadStatus = 'download_error'
+      }
     }
-    attachments.push({ ...file, downloadUrl })
+    attachments.push({
+      ...file,
+      download_status: downloadStatus,
+      downloadUrl,
+    })
   }
 
   return {
@@ -85,7 +115,9 @@ export default defineEventHandler(async (event) => {
       attempt: { ...attempt, attachments },
       student: attempt.canvas_students || null,
       course: courseResult.data || null,
-      assignment: assignmentResult.data || null,
+      assignment: assignmentResult.data
+        ? { ...assignmentResult.data, descriptionText: canvasDescriptionText(assignmentResult.data.description) }
+        : null,
       rubric: rubricResult.data || null,
       latestJob: jobsResult.data || null,
       latestResult,
