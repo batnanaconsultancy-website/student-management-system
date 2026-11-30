@@ -39,6 +39,8 @@ const assessmentScope = ref<'canvas_bachelor' | 'canvas_masters'>('canvas_bachel
 const assessmentCourseId = ref<number | null>(null)
 const assessmentCourseEnabled = ref(false)
 const assessmentAssignments = ref<any[]>([])
+const assessmentAssignmentSearch = ref('')
+const assessmentAssignmentFilter = ref<'all' | 'selected' | 'unselected'>('all')
 const assessmentExaminers = ref<any[]>([])
 const assessmentExaminerScopes = ref<any[]>([])
 const assessmentConfigLoading = ref(false)
@@ -81,6 +83,17 @@ const assessmentCourseItems = computed(() => courses.value
     value: c.id,
   })))
 const selectedAssessmentAssignmentCount = computed(() => assessmentAssignments.value.filter((a) => a.isAssessment).length)
+const unselectedAssessmentAssignmentCount = computed(() => assessmentAssignments.value.length - selectedAssessmentAssignmentCount.value)
+const filteredAssessmentAssignments = computed(() => {
+  const query = assessmentAssignmentSearch.value.trim().toLowerCase()
+  return assessmentAssignments.value.filter((assignment) => {
+    if (assessmentAssignmentFilter.value === 'selected' && !assignment.isAssessment) return false
+    if (assessmentAssignmentFilter.value === 'unselected' && assignment.isAssessment) return false
+    if (!query) return true
+    return String(assignment.name || '').toLowerCase().includes(query)
+      || String(assignment.id).includes(query)
+  })
+})
 const assessmentScopeItems = [
   { label: 'Canvas Bachelor', value: 'canvas_bachelor' },
   { label: 'Canvas Masters', value: 'canvas_masters' },
@@ -700,8 +713,49 @@ function groupBadgeColor(mastered: number, total: number) {
             <div v-else-if="assessmentAssignments.length === 0" class="text-sm text-muted py-8 text-center">
               No assignments were found for this course.
             </div>
-            <div v-else class="divide-y divide-default">
-              <div v-for="assignment in assessmentAssignments" :key="assignment.id" class="flex items-center justify-between gap-3 py-3">
+            <div v-else>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 mb-3 text-xs text-muted">
+                <span>{{ assessmentAssignments.length }} discovered</span>
+                <span>{{ selectedAssessmentAssignmentCount }} selected</span>
+                <span>{{ unselectedAssessmentAssignmentCount }} not selected</span>
+              </div>
+
+              <UInput
+                v-model="assessmentAssignmentSearch"
+                icon="i-lucide-search"
+                placeholder="Search assignment name or Canvas ID"
+                class="w-full mb-3"
+              />
+
+              <div class="flex flex-wrap gap-2 mb-3">
+                <UButton
+                  size="xs"
+                  :variant="assessmentAssignmentFilter === 'all' ? 'solid' : 'outline'"
+                  @click="assessmentAssignmentFilter = 'all'"
+                >
+                  All ({{ assessmentAssignments.length }})
+                </UButton>
+                <UButton
+                  size="xs"
+                  :variant="assessmentAssignmentFilter === 'selected' ? 'solid' : 'outline'"
+                  @click="assessmentAssignmentFilter = 'selected'"
+                >
+                  Selected ({{ selectedAssessmentAssignmentCount }})
+                </UButton>
+                <UButton
+                  size="xs"
+                  :variant="assessmentAssignmentFilter === 'unselected' ? 'solid' : 'outline'"
+                  @click="assessmentAssignmentFilter = 'unselected'"
+                >
+                  Not selected ({{ unselectedAssessmentAssignmentCount }})
+                </UButton>
+              </div>
+
+              <div v-if="filteredAssessmentAssignments.length === 0" class="text-sm text-muted py-6 text-center">
+                No assignments match this search and filter.
+              </div>
+              <div v-else class="divide-y divide-default">
+              <div v-for="assignment in filteredAssessmentAssignments" :key="assignment.id" class="flex items-center justify-between gap-3 py-3">
                 <div class="min-w-0">
                   <p class="text-sm font-medium text-highlighted">{{ assignment.name }}</p>
                   <p class="text-xs text-muted">
@@ -714,6 +768,7 @@ function groupBadgeColor(mastered: number, total: number) {
                   :disabled="assessmentSaveBusy === `assignment:${assignment.id}`"
                   @update:model-value="saveAssessmentAssignment(assignment, $event)"
                 />
+              </div>
               </div>
             </div>
           </UCard>

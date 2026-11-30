@@ -18,10 +18,6 @@ export default defineEventHandler(async (event) => {
     .limit(1)
     .maybeSingle()
   if (rubricError) throw createError({ statusCode: 500, statusMessage: rubricError.message })
-  if (!rubric) {
-    throw createError({ statusCode: 409, statusMessage: 'This assignment has no captured Canvas rubric. Add a rubric and sync the assignment before requesting AI grading.' })
-  }
-
   const idempotencyKey = `${attempt.id}:${attempt.content_sha256 || 'no-hash'}:${rubric?.id || 'no-rubric'}`
   const { data: existing, error: existingError } = await service
     .from('canvas_ai_grading_jobs')

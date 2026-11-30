@@ -29,6 +29,7 @@ export default defineEventHandler(async (event) => {
       canvas_course_id: courseId,
       canvas_assignment_id: a.id,
       name: a.name || `Assignment ${a.id}`,
+      description: a.description || null,
       due_at: a.due_at || null,
       points_possible: a.points_possible ?? null,
       synced_at: new Date().toISOString(),
@@ -52,6 +53,7 @@ export default defineEventHandler(async (event) => {
         assignments: canvasAssignments.map((a) => ({
           id: a.id,
           name: a.name || `Assignment ${a.id}`,
+          description: a.description || null,
           dueAt: a.due_at || null,
           pointsPossible: a.points_possible ?? null,
           isAssessment: selected.get(a.id) === true,

@@ -171,6 +171,11 @@ onMounted(loadAssessment)
           class="mb-4"
         />
 
+        <UCard v-if="assessment.assignment?.descriptionText" class="mb-4">
+          <h3 class="font-semibold text-highlighted mb-2">Assignment instructions</h3>
+          <div class="text-sm whitespace-pre-wrap">{{ assessment.assignment.descriptionText }}</div>
+        </UCard>
+
         <UCard class="mb-4">
           <div class="flex items-center justify-between gap-3 mb-3">
             <h3 class="font-semibold text-highlighted">Submission evidence</h3>
@@ -224,6 +229,43 @@ onMounted(loadAssessment)
           </div>
           <p v-if="assessment.latestJob?.last_error" class="text-sm text-error mb-3">{{ assessment.latestJob.last_error }}</p>
           <div v-if="assessment.latestResult" class="space-y-3">
+            <UAlert
+              :color="assessment.latestResult.raw_response?.criteria_source === 'ai_generated' ? 'warning' : 'info'"
+              variant="subtle"
+              :title="assessment.latestResult.raw_response?.criteria_source === 'ai_generated' ? 'AI-generated assessment criteria' : 'Canvas rubric assessment'"
+              :description="assessment.latestResult.raw_response?.criteria_source === 'ai_generated'
+                ? 'No official Canvas rubric was available. These provisional criteria were generated from the assignment instructions and are not an official Canvas rubric.'
+                : 'This assessment used the rubric recorded from Canvas.'"
+            />
+            <div
+              v-if="assessment.latestResult.raw_response?.criteria_source === 'ai_generated'
+                && assessment.latestResult.raw_response?.generated_criteria?.length"
+              class="rounded-lg border border-warning/40 p-3 space-y-3"
+            >
+              <div>
+                <p class="text-sm font-semibold">Provisional assessment criteria</p>
+                <p class="text-xs text-muted">
+                  AI-generated from the assignment instructions. These are not an official Canvas rubric.
+                </p>
+              </div>
+              <div
+                v-for="(criterion, index) in assessment.latestResult.raw_response.generated_criteria"
+                :key="criterion.id || index"
+                class="rounded-md bg-elevated/40 p-3"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-sm font-medium">
+                    {{ criterion.name || `Criterion ${index + 1}` }}
+                  </p>
+                  <UBadge color="warning" variant="subtle">
+                    {{ criterion.max_score }} points
+                  </UBadge>
+                </div>
+                <p v-if="criterion.description" class="text-sm text-muted mt-2 whitespace-pre-wrap">
+                  {{ criterion.description }}
+                </p>
+              </div>
+            </div>
             <div class="flex flex-wrap gap-4">
               <div>
                 <p class="text-xs text-muted">Suggested score</p>
@@ -235,11 +277,30 @@ onMounted(loadAssessment)
               </div>
             </div>
             <p v-if="assessment.latestResult.overall_feedback" class="text-sm whitespace-pre-wrap">{{ assessment.latestResult.overall_feedback }}</p>
+            <div v-if="assessment.latestResult.raw_response?.evidence_extraction" class="rounded-lg border border-default p-3 space-y-2">
+              <p class="text-sm font-semibold">Submission-file extraction</p>
+              <p class="text-xs text-muted">
+                {{ assessment.latestResult.raw_response.evidence_extraction.extracted_file_count }} file(s) with text extracted;
+                {{ assessment.latestResult.raw_response.evidence_extraction.unreadable_file_count }} file(s) unavailable or not extractable.
+              </p>
+              <div
+                v-for="(file, index) in assessment.latestResult.raw_response.evidence_extraction.files || []"
+                :key="`${file.filename}-${index}`"
+                class="text-xs"
+              >
+                <p class="font-medium">{{ file.filename }} — {{ file.status }}</p>
+                <p v-if="file.message" class="text-muted">{{ file.message }}</p>
+              </div>
+            </div>
             <div v-if="assessment.latestResult.criterion_feedback?.length" class="space-y-2">
-              <div v-for="(criterion, index) in assessment.latestResult.criterion_feedback" :key="index" class="rounded-lg bg-elevated/40 p-3">
-                <p class="text-sm font-medium">{{ criterion.criterion || criterion.name || `Criterion ${index + 1}` }}</p>
-                <p class="text-sm text-muted mt-1">{{ criterion.feedback || criterion.rationale }}</p>
-                <p v-if="criterion.suggested_score != null" class="text-xs text-muted mt-1">Suggested: {{ criterion.suggested_score }}</p>
+              <div v-for="(criterion, index) in assessment.latestResult.criterion_feedback" :key="criterion.criterion_id || index" class="rounded-lg bg-elevated/40 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-sm font-medium">{{ criterion.criterion_name || `Criterion ${index + 1}` }}</p>
+                  <UBadge color="neutral" variant="subtle">{{ criterion.score }} / {{ criterion.max_score }}</UBadge>
+                </div>
+                <p v-if="criterion.evidence" class="text-sm mt-2"><span class="font-medium">Evidence:</span> {{ criterion.evidence }}</p>
+                <p v-if="criterion.feedback" class="text-sm text-muted mt-1">{{ criterion.feedback }}</p>
+                <p v-if="criterion.confidence" class="text-xs text-muted mt-1">AI confidence: {{ criterion.confidence }}</p>
               </div>
             </div>
           </div>

@@ -161,6 +161,7 @@ export async function syncCanvasCourse(supabase, canvasCourseId) {
     canvas_course_id: canvasCourseId,
     canvas_assignment_id: a.id,
     name: a.name || `Assignment ${a.id}`,
+    description: a.description || null,
     due_at: a.due_at || null,
     points_possible: a.points_possible ?? null,
     synced_at: new Date().toISOString(),
