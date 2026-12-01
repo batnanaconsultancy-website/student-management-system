@@ -197,7 +197,13 @@ onMounted(loadAssessment)
 </script>
 
 <template>
-  <UDashboardPanel id="canvas-examiner-assessment">
+  <UDashboardPanel
+    id="canvas-examiner-assessment"
+    :ui="{
+      root: 'h-full min-h-0 overflow-hidden',
+      body: 'min-h-0 overflow-y-auto',
+    }"
+  >
     <template #header>
       <UDashboardNavbar title="Canvas Assessment">
         <template #leading>
