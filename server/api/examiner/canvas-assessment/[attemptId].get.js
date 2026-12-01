@@ -4,24 +4,59 @@ import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/serve
 import { requireCanvasAssessmentAttempt } from '~/server/utils/canvasAssessmentAccess'
 
 function canvasDescriptionText(value) {
+  const namedEntities = {
+    nbsp: ' ',
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    rsquo: "'",
+    lsquo: "'",
+    rdquo: '"',
+    ldquo: '"',
+    ndash: '–',
+    mdash: '—',
+    hellip: '…',
+    bull: '•',
+    copy: '©',
+    reg: '®',
+    trade: '™',
+  }
+
   return String(value || '')
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, '\n')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<br\s*\/?\s*>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '\n• ')
+    .replace(/<\/(p|div|h[1-6]|tr|section|article|blockquote)>/gi, '\n')
+    .replace(/<\/li>/gi, '\n')
+    .replace(/<\/(ul|ol)>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, (entity, code) => {
+      if (code[0] === '#') {
+        const hex = code[1]?.toLowerCase() === 'x'
+        const number = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10)
+
+        if (!Number.isFinite(number) || number <= 0 || number > 0x10ffff) {
+          return ' '
+        }
+
+        try {
+          return String.fromCodePoint(number)
+        } catch {
+          return ' '
+        }
+      }
+
+      return namedEntities[code.toLowerCase()] ?? entity
+    })
     .replace(/[ \t]+/g, ' ')
-    .replace(/\n[ \t]+/g, '\n')
+    .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
-
 export default defineEventHandler(async (event) => {
   const supabase = await serverSupabaseClient(event)
   const attemptId = getRouterParam(event, 'attemptId')
@@ -112,7 +147,7 @@ export default defineEventHandler(async (event) => {
   return {
     data: {
       scope,
-      attempt: { ...attempt, attachments },
+      attempt: { ...attempt, bodyText: canvasDescriptionText(attempt.body), attachments },
       student: attempt.canvas_students || null,
       course: courseResult.data || null,
       assignment: assignmentResult.data
