@@ -10,9 +10,38 @@ const loading = ref(true)
 const requesting = ref(false)
 const savingReview = ref(false)
 const publishing = ref(false)
+const correctionRevision = ref(false)
 const approvedScore = ref<number | null>(null)
 const approvedGrade = ref('')
 const examinerFeedback = ref('')
+const criterionReviews = ref<any[]>([])
+const criterionTotal = computed(() => {
+  if (!criterionReviews.value.length) return null
+
+  let total = 0
+  for (const criterion of criterionReviews.value) {
+    const rawScore = criterion.score
+    if (
+      rawScore === null ||
+      rawScore === undefined ||
+      (typeof rawScore === 'string' && rawScore.trim() === '')
+    ) return null
+
+    const score = Number(rawScore)
+    const maximum = Number(criterion.max_score)
+    if (
+      !Number.isFinite(score) ||
+      !Number.isFinite(maximum) ||
+      score < 0 ||
+      maximum < 0 ||
+      score > maximum
+    ) return null
+
+    total += score
+  }
+
+  return total
+})
 const assessment = ref<any>(null)
 
 async function loadAssessment() {
@@ -20,6 +49,7 @@ async function loadAssessment() {
   try {
     const response: any = await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}`)
     assessment.value = response?.data || null
+    correctionRevision.value = false
     approvedScore.value =
       assessment.value?.latestReview?.review_score ??
       assessment.value?.latestReview?.approved_score ??
@@ -39,6 +69,27 @@ async function loadAssessment() {
       assessment.value?.latestApprovedReview?.examiner_feedback ??
       assessment.value?.latestResult?.overall_feedback ??
       ''
+
+    const savedCriteria = assessment.value?.latestReview?.criterion_reviews
+    const sourceCriteria = Array.isArray(savedCriteria) && savedCriteria.length
+      ? savedCriteria
+      : assessment.value?.latestResult?.criterion_feedback
+
+    criterionReviews.value = Array.isArray(sourceCriteria)
+      ? sourceCriteria.map((criterion: any) => ({
+          criterion_id: criterion.criterion_id,
+          criterion_name: criterion.criterion_name,
+          max_score: criterion.max_score,
+          score: criterion.score === null || criterion.score === undefined || criterion.score === ''
+            ? null
+            : Number(criterion.score),
+          feedback: criterion.feedback ?? '',
+          evidence: criterion.evidence ?? '',
+          confidence: criterion.confidence ?? '',
+          ai_score: criterion.ai_score ?? criterion.score,
+          ai_feedback: criterion.ai_feedback ?? criterion.feedback ?? '',
+        }))
+      : []
   } catch (error: any) {
     showError('Could not load Canvas assessment', error?.data?.statusMessage || error.message)
   } finally {
@@ -47,17 +98,42 @@ async function loadAssessment() {
 }
 
 async function saveExaminerReview(status: 'draft' | 'approved') {
-  if (!assessment.value?.latestResult?.id) return
+  const gradingResultId = correctionRevision.value
+    ? assessment.value?.latestApprovedReview?.grading_result_id
+    : assessment.value?.latestReview?.status === 'draft'
+      ? assessment.value.latestReview.grading_result_id
+      : assessment.value?.latestResult?.id
+
+  if (!gradingResultId) {
+    showError('Cannot save review', 'The grading result associated with this review is unavailable.')
+    return
+  }
+
+  if (criterionReviews.value.length && criterionTotal.value === null) {
+    showError(
+      'Incomplete criterion review',
+      'Enter a valid score within the permitted range for every criterion before saving or approving.',
+    )
+    return
+  }
+
   savingReview.value = true
   try {
     await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}/review`, {
       method: 'POST',
       body: {
-        gradingResultId: assessment.value.latestResult.id,
+        gradingResultId,
         status,
-        score: approvedScore.value,
+        score: criterionTotal.value ?? approvedScore.value,
         grade: approvedGrade.value,
         feedback: examinerFeedback.value,
+        criterionReviews: criterionReviews.value.length
+          ? criterionReviews.value.map((criterion: any) => ({
+              criterion_id: criterion.criterion_id,
+              score: criterion.score,
+              feedback: criterion.feedback,
+            }))
+          : null,
       },
     })
     showSuccess(status === 'approved' ? 'Grade approved' : 'Review saved', status === 'approved'
@@ -354,19 +430,98 @@ onMounted(loadAssessment)
                   {{ assessment.latestPublishJob.last_error }}
                 </p>
               </div>
+              <div v-if="assessment.latestReview?.status === 'approved'" class="border-t border-default pt-3">
+                <UButton
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-file-pen-line"
+                  :disabled="correctionRevision"
+                  @click="correctionRevision = true"
+                >
+                  Create correction revision
+                </UButton>
+                <p class="text-xs text-muted mt-2">
+                  This starts a new review using the approved review as its basis. The existing approval and its Canvas publication record remain unchanged. A newly approved correction must be published separately.
+                </p>
+              </div>
             </div>
 
-            <div v-if="assessment.latestResult && assessment.latestReview?.status !== 'approved'" class="space-y-3 border-t border-default pt-4">
+            <div
+              v-if="(assessment.latestResult || (correctionRevision && assessment.latestApprovedReview?.grading_result_id)) && (assessment.latestReview?.status !== 'approved' || correctionRevision)"
+              class="space-y-3 border-t border-default pt-4"
+            >
               <div>
-                <h4 class="text-sm font-semibold text-highlighted">Examiner decision</h4>
+                <h4 class="text-sm font-semibold text-highlighted">{{ correctionRevision ? "Correction revision" : "Examiner decision" }}</h4>
                 <p class="text-xs text-muted mt-1">
                   Review the AI suggestion, adjust it, and save a draft or approve the final score.
                 </p>
               </div>
 
+              <div v-if="criterionReviews.length" class="space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h5 class="text-sm font-semibold text-highlighted">Examiner criterion review</h5>
+                    <p class="text-xs text-muted">
+                      Edit each criterion score and feedback. The total is calculated automatically.
+                    </p>
+                  </div>
+                  <UBadge color="info" variant="subtle">
+                    Total: {{ criterionTotal }} / {{ criterionReviews.reduce((sum, item) => sum + Number(item.max_score || 0), 0) }}
+                  </UBadge>
+                </div>
+
+                <div
+                  v-for="(criterion, index) in criterionReviews"
+                  :key="criterion.criterion_id || index"
+                  class="rounded-lg border border-default p-3 space-y-3"
+                >
+                  <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p class="text-sm font-semibold">{{ criterion.criterion_name || `Criterion ${index + 1}` }}</p>
+                      <p class="text-xs text-muted">
+                        AI suggestion: {{ criterion.ai_score ?? '—' }} / {{ criterion.max_score }}
+                      </p>
+                    </div>
+                    <UBadge color="neutral" variant="subtle">{{ criterion.max_score }} points maximum</UBadge>
+                  </div>
+
+                  <UFormField label="Examiner score">
+                    <UInput
+                      v-model.number="criterion.score"
+                      type="number"
+                      min="0"
+                      :max="Number(criterion.max_score)"
+                      step="any"
+                      class="w-full"
+                    />
+                  </UFormField>
+
+                  <p v-if="criterion.evidence" class="text-xs text-muted">
+                    <span class="font-medium">AI evidence:</span> {{ criterion.evidence }}
+                  </p>
+
+                  <p v-if="criterion.ai_feedback" class="text-xs text-muted">
+                    <span class="font-medium">AI feedback:</span> {{ criterion.ai_feedback }}
+                  </p>
+
+                  <UFormField label="Examiner criterion feedback">
+                    <UTextarea
+                      v-model="criterion.feedback"
+                      :rows="3"
+                      class="w-full"
+                      placeholder="Explain the Examiner's assessment for this criterion…"
+                    />
+                  </UFormField>
+                </div>
+              </div>
+
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <UFormField label="Approved score">
+                <UFormField :label="criterionReviews.length ? 'Calculated total score' : 'Approved score'">
+                  <div v-if="criterionReviews.length" class="rounded-md border border-default px-3 py-2 font-semibold">
+                    {{ criterionTotal }} / {{ assessment.assignment?.points_possible ?? '—' }}
+                  </div>
                   <UInput
+                    v-else
                     v-model.number="approvedScore"
                     type="number"
                     min="0"

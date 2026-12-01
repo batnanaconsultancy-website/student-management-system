@@ -47,10 +47,10 @@ export default defineEventHandler(async (event) => {
       .order('captured_at', { ascending: false }).limit(1).maybeSingle(),
     service.from('canvas_ai_grading_jobs').select('id, status, attempts, last_error, created_at')
       .eq('submission_attempt_id', attempt.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
-    service.from('canvas_examiner_reviews').select('id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, approved_at, created_at')
+    service.from('canvas_examiner_reviews').select('id, grading_result_id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, criterion_reviews, approved_at, created_at')
       .eq('submission_attempt_id', attempt.id).order('created_at', { ascending: false }).limit(1).maybeSingle(),
     service.from('canvas_examiner_reviews')
-      .select('id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, approved_at, created_at')
+      .select('id, grading_result_id, status, review_score, review_grade, approved_score, approved_grade, examiner_feedback, criterion_reviews, approved_at, created_at')
       .eq('submission_attempt_id', attempt.id)
       .eq('status', 'approved')
       .order('approved_at', { ascending: false })
