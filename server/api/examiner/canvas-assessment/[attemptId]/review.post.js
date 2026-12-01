@@ -9,29 +9,24 @@ export default defineEventHandler(async (event) => {
   const body = await readBody(event)
   const resultId = String(body?.gradingResultId || '')
   const status = body?.status ?? 'draft'
+
   if (!['draft', 'approved'].includes(status)) {
     throw createError({ statusCode: 400, statusMessage: 'Status must be draft or approved.' })
   }
-  const score = body?.score === null || body?.score === '' || body?.score === undefined
-    ? null
-    : Number(body.score)
+  if (!resultId) {
+    throw createError({ statusCode: 400, statusMessage: 'gradingResultId is required.' })
+  }
+
   const grade = body?.grade == null ? null : String(body.grade).trim()
   const feedback = body?.feedback == null ? null : String(body.feedback)
-
-  if (!resultId) throw createError({ statusCode: 400, statusMessage: 'gradingResultId is required.' })
-  if (score !== null && (!Number.isFinite(score) || score < 0)) {
-    throw createError({ statusCode: 400, statusMessage: 'Score must be a non-negative number.' })
-  }
-  if (status === 'approved' && score === null && !grade) {
-    throw createError({ statusCode: 400, statusMessage: 'Enter an approved score or grade before approving.' })
-  }
 
   const service = await serverSupabaseServiceRole(event)
   const { data: result, error: resultError } = await service
     .from('canvas_ai_grading_results')
-    .select('id, submission_attempt_id, job_id')
+    .select('id, submission_attempt_id, job_id, criterion_feedback')
     .eq('id', resultId)
     .maybeSingle()
+
   if (resultError) throw createError({ statusCode: 500, statusMessage: resultError.message })
   if (!result || result.submission_attempt_id !== attempt.id) {
     throw createError({ statusCode: 404, statusMessage: 'AI grading result not found for this attempt.' })
@@ -46,7 +41,6 @@ export default defineEventHandler(async (event) => {
   if (gradingJobError) {
     throw createError({ statusCode: 500, statusMessage: gradingJobError.message })
   }
-
   if (
     !gradingJob ||
     gradingJob.submission_attempt_id !== attempt.id ||
@@ -55,6 +49,101 @@ export default defineEventHandler(async (event) => {
     throw createError({
       statusCode: 409,
       statusMessage: 'The AI grading job must complete successfully before an Examiner review can be saved.',
+    })
+  }
+
+  const sourceCriteria = Array.isArray(result.criterion_feedback)
+    ? result.criterion_feedback
+    : []
+  const hasCriteria = sourceCriteria.length > 0
+  let criterionReviews = null
+  let score = body?.score === null || body?.score === '' || body?.score === undefined
+    ? null
+    : Number(body.score)
+
+  if (hasCriteria) {
+    if (!Array.isArray(body?.criterionReviews) || body.criterionReviews.length !== sourceCriteria.length) {
+      throw createError({
+        statusCode: 400,
+        statusMessage: 'Review every assessment criterion before saving.',
+      })
+    }
+
+    const submittedIds = body.criterionReviews.map((item) => String(item?.criterion_id || ''))
+    if (submittedIds.some((id) => !id) || new Set(submittedIds).size !== sourceCriteria.length) {
+      throw createError({
+        statusCode: 400,
+        statusMessage: 'Each assessment criterion must be included exactly once.',
+      })
+    }
+
+    let total = 0
+    criterionReviews = sourceCriteria.map((criterion) => {
+      const submitted = body.criterionReviews.find(
+        (item) => String(item?.criterion_id || '') === String(criterion.criterion_id),
+      )
+      if (!submitted) {
+        throw createError({ statusCode: 400, statusMessage: 'An assessment criterion is missing.' })
+      }
+
+      const rawScore = submitted.score
+      if (
+        rawScore === null ||
+        rawScore === undefined ||
+        (typeof rawScore === 'string' && rawScore.trim() === '')
+      ) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: `Enter a score for "${criterion.criterion_name || 'criterion'}".`,
+        })
+      }
+
+      const criterionScore = Number(rawScore)
+      const maximum = Number(criterion.max_score)
+      const criterionFeedback = submitted.feedback == null ? '' : String(submitted.feedback)
+
+      if (
+        !Number.isFinite(criterionScore) ||
+        !Number.isFinite(maximum) ||
+        maximum < 0 ||
+        criterionScore < 0 ||
+        criterionScore > maximum
+      ) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: `Enter a valid score between 0 and ${maximum} for "${criterion.criterion_name || 'criterion'}".`,
+        })
+      }
+      if (criterionFeedback.length > 10000) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: 'Criterion feedback cannot exceed 10000 characters.',
+        })
+      }
+
+      total += criterionScore
+      return {
+        criterion_id: criterion.criterion_id,
+        score: criterionScore,
+        feedback: criterionFeedback,
+      }
+    })
+
+    score = total
+  } else if (Array.isArray(body?.criterionReviews) && body.criterionReviews.length) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'This AI result does not contain criteria to review.',
+    })
+  }
+
+  if (score !== null && (!Number.isFinite(score) || score < 0)) {
+    throw createError({ statusCode: 400, statusMessage: 'Score must be a non-negative number.' })
+  }
+  if (status === 'approved' && score === null && !grade) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Enter an approved score or grade before approving.',
     })
   }
 
@@ -69,6 +158,7 @@ export default defineEventHandler(async (event) => {
     if (assignmentError) {
       throw createError({ statusCode: 500, statusMessage: assignmentError.message })
     }
+
     const maximum = Number(assignment?.points_possible)
     if (!assignment || assignment.points_possible === null || !Number.isFinite(maximum) || maximum < 0) {
       throw createError({
@@ -91,6 +181,7 @@ export default defineEventHandler(async (event) => {
       p_review_score: score,
       p_review_grade: grade,
       p_examiner_feedback: feedback,
+      p_criterion_reviews: criterionReviews,
     },
   )
 
@@ -101,7 +192,9 @@ export default defineEventHandler(async (event) => {
         ? 400
         : error.code === 'P0002'
           ? 404
-          : 500
+          : error.code === '42501'
+            ? 403
+            : 500
 
     throw createError({
       statusCode,
@@ -110,7 +203,6 @@ export default defineEventHandler(async (event) => {
   }
 
   const review = reviewResult?.review
-
   if (!review) {
     throw createError({
       statusCode: 500,
