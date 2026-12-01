@@ -263,7 +263,7 @@ onMounted(loadAssessment)
             <h3 class="font-semibold text-highlighted">Submission evidence</h3>
             <UBadge color="neutral" variant="subtle">Captured {{ formatDate(assessment.attempt.captured_at) }}</UBadge>
           </div>
-          <div v-if="assessment.attempt.body" class="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">{{ assessment.attempt.body }}</div>
+          <div v-if="assessment.attempt.bodyText" class="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">{{ assessment.attempt.bodyText }}</div>
           <p v-else class="text-sm text-muted">No text body was included in this Canvas attempt.</p>
           <p v-if="assessment.attempt.url" class="text-sm mt-3">
             <a :href="assessment.attempt.url" target="_blank" rel="noopener noreferrer" class="text-primary underline">Open submitted URL</a>
