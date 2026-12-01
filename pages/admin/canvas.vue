@@ -370,7 +370,13 @@ function groupBadgeColor(mastered: number, total: number) {
 </script>
 
 <template>
-  <UDashboardPanel id="canvas" :ui="{ body: 'overflow-auto' }">
+  <UDashboardPanel
+    id="canvas"
+    :ui="{
+      root: 'h-full min-h-0 overflow-hidden',
+      body: 'min-h-0 flex-1 overflow-y-auto',
+    }"
+  >
     <template #header>
       <UDashboardNavbar title="Canvas">
         <template #leading>
