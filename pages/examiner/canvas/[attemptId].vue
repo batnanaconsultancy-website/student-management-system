@@ -201,7 +201,7 @@ onMounted(loadAssessment)
     id="canvas-examiner-assessment"
     :ui="{
       root: 'h-full min-h-0 overflow-hidden',
-      body: 'min-h-0 overflow-y-auto',
+      body: 'min-h-0 overflow-y-auto [&>*]:shrink-0',
     }"
   >
     <template #header>
