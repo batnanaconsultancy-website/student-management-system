@@ -283,6 +283,33 @@ export async function publishCanvasGrade(courseId, assignmentId, canvasUserId, p
   return response.json()
 }
 
+
+/**
+ * Fetch a Canvas user's live profile using the server-side integration
+ * credential. Identity verification must use primary_email from this
+ * response, never the cached canvas_students.email value.
+ */
+export async function getCanvasUserProfile(canvasUserId) {
+  const cfg = getConfig()
+  assertConfigured(cfg)
+
+  const response = await fetch(
+    `https://${cfg.domain}/api/v1/users/${canvasUserId}/profile`,
+    {
+      headers: { Authorization: `Bearer ${cfg.token}` },
+      signal: AbortSignal.timeout(15_000),
+    },
+  )
+
+  if (!response.ok) {
+    const error = new Error(`Canvas user profile verification failed (${response.status})`)
+    error.statusCode = response.status === 404 ? 404 : 502
+    throw error
+  }
+
+  return response.json()
+}
+
 export function isCanvasConfigured() {
   return isConfigured(getConfig());
 }
