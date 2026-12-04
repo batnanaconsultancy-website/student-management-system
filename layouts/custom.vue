@@ -8,6 +8,7 @@
   const userImg = ref<string | null>(null);
   const userLoading = ref(true);
   const studentData = ref(null);
+  const canvasFeedbackEligible = ref(false);
 
   const mainLinks: NavigationMenuItem[] = [
     {
@@ -125,6 +126,31 @@
       if (!error && data) {
         studentData.value = data;
       }
+    }
+
+    // The server decides whether this student may see Canvas Assessment Feedback.
+    // Errors (including Student View) deliberately leave the menu item hidden.
+    try {
+      const access = await $fetch("/api/students/canvas-feedback/access");
+      canvasFeedbackEligible.value = access?.eligible === true;
+
+      if (canvasFeedbackEligible.value) {
+        const guidanceIndex = mainLinks.findIndex(
+          (item) => item.to === "/students/guidance"
+        );
+
+        mainLinks.splice(guidanceIndex >= 0 ? guidanceIndex : mainLinks.length, 0, {
+          label: "Canvas Assessment Feedback",
+          to: "/students/canvas-assessment-feedback",
+          ariaLabel: "Canvas Assessment Feedback",
+          icon: "i-lucide-message-square-text",
+          tooltip: {
+            text: "Review your Canvas submissions and receive reflective feedback",
+          },
+        });
+      }
+    } catch {
+      canvasFeedbackEligible.value = false;
     }
 
     userLoading.value = false;
