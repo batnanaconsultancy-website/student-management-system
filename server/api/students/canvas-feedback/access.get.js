@@ -1,31 +1,14 @@
-import { createError, getCookie } from 'h3'
+import { createError } from 'h3'
 import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/server'
-import {
-  resolveStudentViewContext,
-  STUDENT_VIEW_COOKIE,
-} from '~/server/utils/studentView'
+import { resolveStudentViewContext } from '~/server/utils/studentView'
 
 // GET /api/students/canvas-feedback/access
-// Used only to decide whether to display the student navigation link.
-// Actual feature APIs independently enforce all access rules.
+// Checks only whether the selected student is eligible to see the menu.
+// In Student View this returns eligibility metadata only; all private-data
+// and write endpoints continue to reject Student View independently.
 export default defineEventHandler(async (event) => {
-  if (getCookie(event, STUDENT_VIEW_COOKIE)) {
-    throw createError({
-      statusCode: 403,
-      statusMessage: 'Canvas Assessment Feedback is unavailable in Student View',
-    })
-  }
-
   const client = await serverSupabaseClient(event)
   const context = await resolveStudentViewContext(event, client)
-
-  if (context.isStudentView) {
-    throw createError({
-      statusCode: 403,
-      statusMessage: 'Canvas Assessment Feedback is unavailable in Student View',
-    })
-  }
-
   const service = serverSupabaseServiceRole(event)
 
   const { data: assignment, error } = await service
@@ -46,5 +29,6 @@ export default defineEventHandler(async (event) => {
 
   return {
     eligible: Boolean(assignment),
+    studentView: context.isStudentView === true,
   }
 })

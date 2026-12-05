@@ -10,6 +10,7 @@ const loadingHistory = ref(false)
 const canvasConnected = ref(false)
 const verifiedCanvasEmail = ref('')
 const accessAllowed = ref(false)
+const previewMode = ref(false)
 const studentView = ref(false)
 const pageError = ref('')
 const connectionError = ref('')
@@ -165,20 +166,27 @@ onMounted(async () => {
   pageError.value = ''
 
   try {
-    // This server endpoint rejects Student View, including stale cookies,
-    // and independently verifies Final Project activation.
-    const access = await $fetch<{ eligible?: boolean }>(
-      '/api/students/canvas-feedback/access',
-    )
+    // This endpoint checks only the selected student's activation status.
+    // A validated Admin Student View session receives preview metadata only.
+    const access = await $fetch<{
+      eligible?: boolean
+      studentView?: boolean
+    }>('/api/students/canvas-feedback/access')
 
     if (access?.eligible !== true) {
       pageError.value = 'Your Final Project assessment has not been activated.'
       return
     }
 
+    if (access.studentView === true) {
+      studentView.value = true
+      previewMode.value = true
+      return
+    }
+
     accessAllowed.value = true
 
-    // Restore the verified Canvas connection without asking for the Canvas ID again.
+    // Only a real student session may check the saved Canvas connection.
     try {
       const connection = await $fetch<any>(
         '/api/students/canvas-feedback/status',
@@ -197,20 +205,10 @@ onMounted(async () => {
         'Unable to check your saved Canvas connection. You can verify it again below.'
     }
   } catch (error: any) {
-    const statusCode = error?.statusCode || error?.status ||
-      error?.data?.statusCode
-
-    if (statusCode === 403) {
-      studentView.value = true
-      pageError.value =
-        error?.data?.statusMessage ||
-        'This feature is unavailable in Student View or your assessment is not activated.'
-    } else {
-      pageError.value =
-        error?.data?.statusMessage ||
-        error?.message ||
-        'Unable to verify access to Canvas Assessment Feedback.'
-    }
+    pageError.value =
+      error?.data?.statusMessage ||
+      error?.message ||
+      'Unable to verify access to Canvas Assessment Feedback.'
   } finally {
     loading.value = false
   }
@@ -246,6 +244,31 @@ onMounted(async () => {
           </div>
         </UCard>
 
+        <UCard v-else-if="previewMode">
+          <div class="space-y-4">
+            <UAlert
+              color="warning"
+              variant="subtle"
+              title="Administrator Preview — Read Only"
+              description="You are previewing the Canvas Assessment Feedback page as an administrator. This preview confirms that the selected student is eligible for the feature, but it does not connect to Canvas or display private submission history."
+              icon="i-lucide-eye"
+            />
+            <div class="flex items-start gap-3">
+              <UIcon name="i-lucide-lock" class="size-6 text-warning shrink-0" />
+              <div>
+                <p class="font-medium text-highlighted">
+                  Student actions are disabled in this preview
+                </p>
+                <p class="mt-1 text-sm text-muted">
+                  Canvas account connection, submission history, attachment access,
+                  and reflective feedback are available only when the student signs
+                  in using their own account.
+                </p>
+              </div>
+            </div>
+          </div>
+        </UCard>
+
         <UCard v-else-if="!accessAllowed">
           <div class="flex items-start gap-3">
             <UIcon name="i-lucide-lock" class="size-6 text-warning shrink-0" />
@@ -255,9 +278,6 @@ onMounted(async () => {
               </p>
               <p class="mt-1 text-sm text-muted">
                 {{ pageError }}
-              </p>
-              <p v-if="studentView" class="mt-2 text-sm text-muted">
-                Exit Student View and sign in using your own student account to access this feature.
               </p>
             </div>
           </div>
