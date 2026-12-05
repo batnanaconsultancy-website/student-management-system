@@ -1,5 +1,5 @@
 <script setup lang="ts">
-  import { onMounted, watch } from "vue";
+  import { onMounted, reactive, watch } from "vue";
   import type {  NavigationMenuItem } from "@nuxt/ui";
 
   const supabase = useSupabaseClient();
@@ -10,7 +10,7 @@
   const studentData = ref(null);
   const canvasFeedbackEligible = ref(false);
 
-  const mainLinks: NavigationMenuItem[] = [
+  const mainLinks = reactive<NavigationMenuItem[]>([
     {
       label: "Home",
       to: "/students/dashboard",
@@ -89,7 +89,7 @@
         text: "Guidance & Request",
       },
     },
-  ];
+  ]);
 
   const secondaryLinks: NavigationMenuItem[] = [
     {
