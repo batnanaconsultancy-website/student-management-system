@@ -112,6 +112,70 @@ test('extracts text from a real PDF fixture', async () => {
   assert.match(result.text, /PDF evidence: project evaluates solution/i)
 })
 
+
+test('includes a real PDF as visual evidence even when its selectable text is empty', async () => {
+  const pdf = await readFile(new URL('./fixtures/sample.pdf', import.meta.url))
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'scanned.pdf',
+      download_status: 'archived',
+      storage_path: 'attempt-1/scanned.pdf',
+    }],
+    downloadFile: async () => pdf,
+  })
+
+  assert.ok(result.visualEvidence.length >= 1)
+  assert.equal(result.visualEvidence[0].kind, 'pdf')
+  assert.equal(result.visualEvidence[0].mimeType, 'application/pdf')
+  assert.equal(result.visualEvidence[0].filename, 'scanned.pdf')
+  assert.ok(result.visualEvidence[0].data.length > 0)
+})
+
+test('recognises standalone PNG images by their byte signature', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XioAAAAASUVORK5CYII=', 'base64')
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'diagram.png',
+      download_status: 'archived',
+      storage_path: 'attempt-1/diagram.png',
+    }],
+    downloadFile: async () => png,
+  })
+
+  assert.equal(result.files[0].status, 'visual_only')
+  assert.equal(result.visualEvidence.length, 1)
+  assert.equal(result.visualEvidence[0].kind, 'image')
+  assert.equal(result.visualEvidence[0].mimeType, 'image/png')
+  assert.equal(result.extractedFileCount, 1)
+  assert.equal(result.unreadableFileCount, 0)
+})
+
+test('extracts embedded PNG images from DOCX media entries', async () => {
+  const original = await readFile(new URL('./fixtures/sample.docx', import.meta.url))
+  const zip = await JSZip.loadAsync(original)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XioAAAAASUVORK5CYII=', 'base64')
+  zip.file('word/media/diagram.png', png)
+  const docx = await zip.generateAsync({ type: 'nodebuffer' })
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'report-with-diagram.docx',
+      download_status: 'archived',
+      storage_path: 'attempt-1/report-with-diagram.docx',
+    }],
+    downloadFile: async () => docx,
+  })
+
+  assert.equal(result.files[0].status, 'extracted')
+  assert.match(result.text, /DOCX evidence/i)
+  assert.equal(result.visualEvidence.length, 1)
+  assert.equal(result.visualEvidence[0].kind, 'image')
+  assert.equal(result.visualEvidence[0].mimeType, 'image/png')
+  assert.match(result.visualEvidence[0].filename, /word\/media\/diagram\.png/)
+})
+
 test('extracts text from a real DOCX fixture', async () => {
   const docx = await readFile(new URL('./fixtures/sample.docx', import.meta.url))
 
