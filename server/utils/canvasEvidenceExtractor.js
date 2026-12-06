@@ -122,12 +122,83 @@ async function validateDocxArchive(
     }
   }
 }
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'md', 'markdown', 'csv', 'tsv', 'log', 'json', 'jsonl', 'xml',
+  'html', 'htm', 'xhtml', 'css', 'scss', 'sass', 'less', 'js', 'mjs', 'cjs',
+  'jsx', 'ts', 'tsx', 'vue', 'py', 'pyw', 'java', 'kt', 'kts', 'c', 'h',
+  'cc', 'cpp', 'hpp', 'cs', 'go', 'rs', 'rb', 'php', 'swift', 'sh', 'bash',
+  'zsh', 'sql', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'properties',
+  'env', 'r', 'ipynb', 'makefile', 'dockerfile', 'gradle', 'graphql', 'gql',
+])
+
+function decodeEntities(value) {
+  const named = {
+    nbsp: ' ', amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+    rsquo: "'", lsquo: "'", rdquo: '"', ldquo: '"', ndash: '–',
+    mdash: '—', hellip: '…', bull: '•', copy: '©', reg: '®', trade: '™',
+  }
+
+  return String(value || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z][a-z0-9]+);/gi, (entity, code) => {
+    if (code[0] !== '#') return named[code.toLowerCase()] ?? entity
+    const hex = code[1]?.toLowerCase() === 'x'
+    const number = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10)
+    if (!Number.isFinite(number) || number <= 0 || number > 0x10ffff) return ' '
+    try { return String.fromCodePoint(number) } catch { return ' ' }
+  })
+}
+
+function xmlOrHtmlToText(value) {
+  return cleanText(decodeEntities(String(value || '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h[1-6]|tr|section|article|blockquote|li)>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '\n• ')
+    .replace(/<[^>]+>/g, ' ')))
+}
+
+async function extractOdt(buffer, limits = {}) {
+  await validateDocxArchive(buffer, limits)
+  const archive = await JSZip.loadAsync(buffer, {
+    checkCRC32: false,
+    createFolders: false,
+  })
+  const content = archive.file('content.xml')
+  if (!content) throw new Error('ODT archive does not contain content.xml.')
+  const xml = await content.async('string')
+  return xmlOrHtmlToText(xml).slice(0, MAX_FILE_TEXT)
+}
+
+function extractRtf(buffer) {
+  let value = buffer.toString('latin1')
+
+  value = value.replace(/\\'[0-9a-f]{2}/gi, (match) => {
+    const byte = Number.parseInt(match.slice(2), 16)
+    return new TextDecoder('windows-1252').decode(Uint8Array.of(byte))
+  })
+
+  value = value.replace(/\\u(-?\d+)\??/g, (_match, number) => {
+    let code = Number(number)
+    if (code < 0) code += 65536
+    return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ' '
+  })
+
+  value = value
+    .replace(/\\\*\\[a-z]+\b[^{}]*(?:\{[^{}]*\}[^{}]*)?/gi, ' ')
+    .replace(/\\(par|line|row)\b ?/gi, '\n')
+    .replace(/\\tab\b ?/gi, '\t')
+    .replace(/\\[a-z]+-?\d* ?/gi, ' ')
+    .replace(/\\([{}\\])/g, '$1')
+    .replace(/[{}]/g, ' ')
+
+  return cleanText(value).slice(0, MAX_FILE_TEXT)
+}
+
 async function extractDocument(buffer, filename, docxLimits = {}) {
   const ext = extension(filename)
 
-  if (ext === 'pdf') {
-    return extractPdf(buffer)
-  }
+  if (ext === 'pdf') return extractPdf(buffer)
 
   if (ext === 'docx') {
     await validateDocxArchive(buffer, docxLimits)
@@ -135,8 +206,15 @@ async function extractDocument(buffer, filename, docxLimits = {}) {
     return cleanText(extracted.value).slice(0, MAX_FILE_TEXT)
   }
 
-  if (['txt', 'md', 'csv'].includes(ext)) {
-    return cleanText(buffer.toString('utf8'))
+  if (ext === 'odt') return extractOdt(buffer, docxLimits)
+  if (ext === 'rtf') return extractRtf(buffer)
+
+  if (TEXT_EXTENSIONS.has(ext)) {
+    const decoded = buffer.toString('utf8').replace(/^\uFEFF/, '')
+    if (['html', 'htm', 'xhtml', 'xml'].includes(ext)) {
+      return xmlOrHtmlToText(decoded).slice(0, MAX_FILE_TEXT)
+    }
+    return cleanText(decoded).slice(0, MAX_FILE_TEXT)
   }
 
   return null
@@ -167,12 +245,12 @@ export async function extractCanvasSubmissionEvidence({
     }
 
     const ext = extension(file.filename || file.display_name)
-    if (!['pdf', 'docx', 'txt', 'md', 'csv'].includes(ext)) {
+    if (!['pdf', 'docx', 'odt', 'rtf'].includes(ext) && !TEXT_EXTENSIONS.has(ext)) {
       files.push(result(
         file,
         'unsupported',
         '',
-        'This file format is not supported for text extraction.',
+        'This file format is not supported for text extraction. Legacy DOC files require a document converter.',
       ))
       continue
     }
@@ -268,4 +346,31 @@ export async function extractCanvasSubmissionEvidence({
     extractedFileCount: files.filter((file) => file.status === 'extracted').length,
     unreadableFileCount: files.filter((file) => !['extracted'].includes(file.status)).length,
   }
+}
+
+// Read-only, bounded extraction for the authenticated attachment-preview endpoint.
+export async function extractCanvasAttachmentPreview(buffer, filename) {
+  const input = Buffer.from(buffer || [])
+
+  if (!input.length) {
+    throw new Error('The attachment is empty.')
+  }
+
+  if (input.length > MAX_FILE_BYTES) {
+    throw new Error('The attachment exceeds the 20 MiB preview limit.')
+  }
+
+  const ext = extension(filename)
+
+  if (!['docx', 'odt', 'rtf'].includes(ext) && !TEXT_EXTENSIONS.has(ext)) {
+    throw new Error('This attachment format is not supported for text preview.')
+  }
+
+  const extracted = await extractDocument(input, filename)
+
+  if (extracted === null) {
+    throw new Error('This attachment format is not supported for text preview.')
+  }
+
+  return String(extracted || '').slice(0, MAX_FILE_TEXT)
 }
