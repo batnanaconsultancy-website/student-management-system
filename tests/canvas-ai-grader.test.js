@@ -104,7 +104,7 @@ test('does not grade attachment-only submissions as if file contents were read',
   await assert.rejects(() => requestOpenAiCanvasGrade({
     apiKey: 'test-key', model: 'test-model', attempt: { body: '', attachments: [{ filename: 'report.pdf', download_status: 'archived' }] },
     assignment: {}, rubric, fetchImpl: async () => { throw new Error('network should not be called') },
-  }), /No readable submission text or attachment evidence is available/i)
+  }), /No readable submission text or visual attachment evidence is available/i)
 })
 
 test('marks OpenAI rate limits as retryable', async () => {
@@ -290,6 +290,129 @@ test('sends extracted attachment text to OpenAI as submission evidence', async (
   assert.equal(result.assessment.suggested_score, 8)
 })
 
+
+test('sends scanned PDF visual evidence to Responses API as an input_file', async () => {
+  let requestBody
+
+  await requestOpenAiCanvasGrade({
+    apiKey: 'test-key',
+    model: 'test-model',
+    attempt: { attempt: 1, body: '', attachments: [{ filename: 'scanned.pdf' }] },
+    assignment: { name: 'Scanned submission', points_possible: 10 },
+    rubric,
+    evidenceText: '',
+    evidenceFiles: [
+      { filename: 'scanned.pdf', status: 'visual_only', message: 'No selectable text.' },
+    ],
+    visualEvidence: [{
+      filename: 'scanned.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      data: Buffer.from('%PDF-test').toString('base64'),
+      byteLength: 9,
+    }],
+    fetchImpl: async (_url, options) => {
+      requestBody = JSON.parse(options.body)
+      return mockResponse({
+        id: 'resp_visual_pdf',
+        status: 'completed',
+        model: 'test-model',
+        output: [{
+          type: 'message',
+          status: 'completed',
+          content: [{ type: 'output_text', text: JSON.stringify(assessment) }],
+        }],
+      })
+    },
+  })
+
+  assert.ok(Array.isArray(requestBody.input))
+  const content = requestBody.input[0].content
+  assert.equal(content[0].type, 'input_text')
+  assert.equal(content[1].type, 'input_file')
+  assert.equal(content[1].filename, 'scanned.pdf')
+  assert.match(content[1].file_data, /^data:application\/pdf;base64,/)
+})
+
+test('sends embedded and standalone images to Responses API as high-detail input_image parts', async () => {
+  let requestBody
+
+  await requestOpenAiCanvasGrade({
+    apiKey: 'test-key',
+    model: 'test-model',
+    attempt: { attempt: 1, body: '', attachments: [{ filename: 'diagram.png' }] },
+    assignment: { name: 'Visual submission', points_possible: 10 },
+    rubric,
+    evidenceText: '',
+    evidenceFiles: [
+      { filename: 'report.docx', status: 'visual_only', message: 'Image evidence extracted.' },
+    ],
+    visualEvidence: [{
+      filename: 'report.docx:word/media/diagram.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      data: Buffer.from('png-test').toString('base64'),
+      byteLength: 8,
+    }],
+    fetchImpl: async (_url, options) => {
+      requestBody = JSON.parse(options.body)
+      return mockResponse({
+        id: 'resp_visual_image',
+        status: 'completed',
+        model: 'test-model',
+        output: [{
+          type: 'message',
+          status: 'completed',
+          content: [{ type: 'output_text', text: JSON.stringify(assessment) }],
+        }],
+      })
+    },
+  })
+
+  assert.ok(Array.isArray(requestBody.input))
+  const imagePart = requestBody.input[0].content[1]
+  assert.equal(imagePart.type, 'input_image')
+  assert.equal(imagePart.detail, 'high')
+  assert.match(imagePart.image_url, /^data:image\/png;base64,/)
+})
+
+test('rejects unsupported visual MIME types and malformed Base64', async () => {
+  const invalidEvidence = [
+    {
+      filename: 'unsafe.svg',
+      kind: 'image',
+      mimeType: 'image/svg+xml',
+      data: Buffer.from('<svg></svg>').toString('base64'),
+    },
+    {
+      filename: 'malformed.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      data: 'not-base64!',
+    },
+  ]
+
+  for (const item of invalidEvidence) {
+    let networkCalled = false
+
+    await assert.rejects(() => requestOpenAiCanvasGrade({
+      apiKey: 'test-key',
+      model: 'test-model',
+      attempt: { body: '' },
+      assignment: {},
+      rubric,
+      evidenceText: '',
+      visualEvidence: [item],
+      fetchImpl: async () => {
+        networkCalled = true
+        throw new Error('Network should not be called.')
+      },
+    }), /No readable submission text or visual attachment evidence is available/i)
+
+    assert.equal(networkCalled, false)
+  }
+})
+
 test('does not treat unreadable attachment metadata as submission evidence', async () => {
   let networkCalled = false
 
@@ -310,7 +433,7 @@ test('does not treat unreadable attachment metadata as submission evidence', asy
       networkCalled = true
       throw new Error('Network should not be called.')
     },
-  }), /No readable submission text or attachment evidence is available/i)
+  }), /No readable submission text or visual attachment evidence is available/i)
 
   assert.equal(networkCalled, false)
 })

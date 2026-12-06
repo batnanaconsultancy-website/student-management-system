@@ -10,6 +10,8 @@ const MAX_PDF_PAGES = 200
 const MAX_DOCX_ENTRIES = 2048
 const MAX_DOCX_ENTRY_BYTES = 25 * 1024 * 1024
 const MAX_DOCX_EXPANDED_BYTES = 100 * 1024 * 1024
+const MAX_VISUAL_FILES = 20
+const MAX_VISUAL_BYTES = 30 * 1024 * 1024
 
 function result(file, status, text = '', message = null) {
   return {
@@ -220,6 +222,101 @@ async function extractDocument(buffer, filename, docxLimits = {}) {
   return null
 }
 
+
+function detectRasterImage(buffer) {
+  if (
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  ) return 'image/png'
+
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff
+  ) return 'image/jpeg'
+
+  if (
+    buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) return 'image/webp'
+
+  if (
+    buffer.length >= 6 &&
+    ['GIF87a', 'GIF89a'].includes(buffer.toString('ascii', 0, 6))
+  ) return 'image/gif'
+
+  return null
+}
+
+function isPdf(buffer) {
+  return buffer.length >= 5 && buffer.subarray(0, 5).toString('ascii') === '%PDF-'
+}
+
+async function collectVisualEvidence(buffer, filename, limits = {}) {
+  const ext = extension(filename)
+  const items = []
+
+  if (ext === 'pdf' && isPdf(buffer)) {
+    items.push({
+      filename: filename || 'submission.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      data: buffer.toString('base64'),
+      byteLength: buffer.length,
+    })
+    return items
+  }
+
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) {
+    const mimeType = detectRasterImage(buffer)
+    if (mimeType) {
+      items.push({
+        filename: filename || 'submission-image',
+        kind: 'image',
+        mimeType,
+        data: buffer.toString('base64'),
+        byteLength: buffer.length,
+      })
+    }
+    return items
+  }
+
+  if (!['docx', 'odt'].includes(ext)) return items
+
+  await validateDocxArchive(buffer, limits)
+
+  const archive = await JSZip.loadAsync(buffer, {
+    checkCRC32: false,
+    createFolders: false,
+  })
+
+  const imageEntries = Object.values(archive.files).filter((entry) => {
+    if (entry.dir) return false
+    const name = entry.name.replace(/\\/g, '/')
+    if (ext === 'docx') return /^word\/media\//i.test(name)
+    return /^Pictures\//i.test(name)
+  })
+
+  for (const entry of imageEntries) {
+    const imageBuffer = await entry.async('nodebuffer')
+    const mimeType = detectRasterImage(imageBuffer)
+
+    // Do not trust archive names or declared MIME types. Only send recognised
+    // PNG/JPEG/WebP/GIF byte signatures to the vision model.
+    if (!mimeType) continue
+
+    items.push({
+      filename: `${filename || 'document'}:${entry.name}`,
+      kind: 'image',
+      mimeType,
+      data: imageBuffer.toString('base64'),
+      byteLength: imageBuffer.length,
+    })
+  }
+
+  return items
+}
+
 export async function extractCanvasSubmissionEvidence({
   attachments = [],
   downloadFile,
@@ -230,8 +327,12 @@ export async function extractCanvasSubmissionEvidence({
   maxDocxExpandedBytes = MAX_DOCX_EXPANDED_BYTES,
 }) {
   const files = []
+  const visualEvidence = []
   let totalBytes = 0
   let totalText = 0
+  let totalVisualBytes = 0
+
+  const visualCount = () => visualEvidence.length
 
   for (const file of attachments) {
     if (file.download_status !== 'archived' || !file.storage_path) {
@@ -244,13 +345,17 @@ export async function extractCanvasSubmissionEvidence({
       continue
     }
 
-    const ext = extension(file.filename || file.display_name)
-    if (!['pdf', 'docx', 'odt', 'rtf'].includes(ext) && !TEXT_EXTENSIONS.has(ext)) {
+    const filename = file.filename || file.display_name || 'Unnamed attachment'
+    const ext = extension(filename)
+    const supportedText = ['pdf', 'docx', 'odt', 'rtf'].includes(ext) || TEXT_EXTENSIONS.has(ext)
+    const supportedVisual = ['pdf', 'docx', 'odt', 'png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)
+
+    if (!supportedText && !supportedVisual) {
       files.push(result(
         file,
         'unsupported',
         '',
-        'This file format is not supported for text extraction. Legacy DOC files require a document converter.',
+        'This file format is not supported for extraction. Legacy DOC files require a document converter.',
       ))
       continue
     }
@@ -283,40 +388,123 @@ export async function extractCanvasSubmissionEvidence({
 
       totalBytes += buffer.length
 
-      const extracted = await extractDocument(
-        buffer,
-        file.filename || file.display_name,
-        {
-          maxEntries: maxDocxEntries,
-          maxEntryBytes: maxDocxEntryBytes,
-          maxExpandedBytes: maxDocxExpandedBytes,
-        },
-      )
+      let extracted = null
+      let textError = null
 
-      if (extracted === null) {
-        files.push(result(file, 'unsupported', '', 'Unsupported file format.'))
-        continue
+      if (supportedText) {
+        try {
+          extracted = await extractDocument(buffer, filename, {
+            maxEntries: maxDocxEntries,
+            maxEntryBytes: maxDocxEntryBytes,
+            maxExpandedBytes: maxDocxExpandedBytes,
+          })
+        } catch (error) {
+          textError = error
+        }
       }
 
-      if (!extracted) {
+      let visualItems = []
+      let visualError = null
+
+      if (supportedVisual) {
+        try {
+          visualItems = await collectVisualEvidence(buffer, filename, {
+            maxEntries: maxDocxEntries,
+            maxEntryBytes: maxDocxEntryBytes,
+            maxExpandedBytes: maxDocxExpandedBytes,
+          })
+        } catch (error) {
+          visualError = error
+        }
+      }
+
+      let addedVisualCount = 0
+      let addedVisualBytes = 0
+
+      for (const item of visualItems) {
+        if (visualCount() >= MAX_VISUAL_FILES) break
+
+        const remainingVisualBytes = MAX_VISUAL_BYTES - totalVisualBytes - addedVisualBytes
+        if (item.byteLength > remainingVisualBytes) continue
+
+        visualEvidence.push(item)
+        addedVisualCount += 1
+        addedVisualBytes += item.byteLength
+      }
+
+      totalVisualBytes += addedVisualBytes
+
+      const hasText = typeof extracted === 'string' && Boolean(extracted.trim())
+      const hasVisual = addedVisualCount > 0
+
+      if (hasText) {
+        const remaining = MAX_TOTAL_TEXT - totalText
+
+        if (remaining <= 0) {
+          files.push(result(
+            file,
+            hasVisual ? 'visual_only' : 'skipped_limit',
+            '',
+            hasVisual
+              ? 'Visual evidence was retained; the total extracted-text limit was reached.'
+              : 'The total extracted-text limit was reached.',
+          ))
+          continue
+        }
+
+        const text = extracted.slice(0, remaining)
+        totalText += text.length
         files.push(result(
           file,
-          'no_extractable_text',
-          '',
-          'No text could be extracted. The file may be scanned, image-only, encrypted or empty.',
+          'extracted',
+          text,
+          hasVisual ? `Visual evidence also included (${addedVisualCount} item(s)).` : null,
         ))
         continue
       }
 
-      const remaining = MAX_TOTAL_TEXT - totalText
-      if (remaining <= 0) {
-        files.push(result(file, 'skipped_limit', '', 'The total extracted-text limit was reached.'))
+      if (hasVisual) {
+        files.push(result(
+          file,
+          'visual_only',
+          '',
+          'No selectable text was extracted. Visual evidence was retained for AI inspection.',
+        ))
         continue
       }
 
-      const text = extracted.slice(0, remaining)
-      totalText += text.length
-      files.push(result(file, 'extracted', text))
+      if (textError || visualError) {
+        const error = textError || visualError
+        files.push(result(
+          file,
+          'unreadable',
+          '',
+          `Evidence extraction failed: ${String(error?.message || 'unknown error').slice(0, 300)}`,
+        ))
+        continue
+      }
+
+      if (extracted === null && !supportedVisual) {
+        files.push(result(file, 'unsupported', '', 'Unsupported file format.'))
+        continue
+      }
+
+      if (visualItems.length && !hasVisual) {
+        files.push(result(
+          file,
+          'skipped_limit',
+          '',
+          'Visual evidence was detected but exceeded the visual evidence count or size limit.',
+        ))
+        continue
+      }
+
+      files.push(result(
+        file,
+        'no_extractable_text',
+        '',
+        'No readable text or supported visual content was found. The file may be empty, encrypted or use an unsupported image format.',
+      ))
     } catch (error) {
       if (error?.code === 'CANVAS_EVIDENCE_TOO_LARGE') {
         const status = maxBytes < maxFileBytes ? 'skipped_limit' : 'too_large'
@@ -331,10 +519,12 @@ export async function extractCanvasSubmissionEvidence({
         file,
         'unreadable',
         '',
-        `Text extraction failed: ${String(error?.message || 'unknown error').slice(0, 300)}`,
+        `Evidence extraction failed: ${String(error?.message || 'unknown error').slice(0, 300)}`,
       ))
     }
   }
+
+  const usableStatuses = ['extracted', 'visual_only']
 
   return {
     files,
@@ -343,8 +533,11 @@ export async function extractCanvasSubmissionEvidence({
       .map((file) => `FILE: ${file.filename}\n${file.text}`)
       .join('\n\n')
       .slice(0, MAX_TOTAL_TEXT),
-    extractedFileCount: files.filter((file) => file.status === 'extracted').length,
-    unreadableFileCount: files.filter((file) => !['extracted'].includes(file.status)).length,
+    visualEvidence,
+    extractedFileCount: files.filter((file) => usableStatuses.includes(file.status)).length,
+    unreadableFileCount: files.filter((file) => !usableStatuses.includes(file.status)).length,
+    visualEvidenceCount: visualEvidence.length,
+    visualEvidenceBytes: totalVisualBytes,
   }
 }
 
