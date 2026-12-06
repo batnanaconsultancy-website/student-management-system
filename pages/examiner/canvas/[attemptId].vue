@@ -270,13 +270,33 @@ onMounted(loadAssessment)
           </p>
           <div v-if="assessment.attempt.attachments?.length" class="mt-4 border-t border-default pt-3">
             <h4 class="text-sm font-medium text-highlighted mb-2">Attachments</h4>
-            <div v-for="file in assessment.attempt.attachments" :key="`${file.id}-${file.filename}`" class="flex items-center justify-between gap-3 py-2">
-              <div class="min-w-0">
-                <p class="text-sm truncate">{{ file.display_name || file.filename }}</p>
-                <p class="text-xs text-muted">{{ file.content_type || 'File' }} · {{ file.size || 'Unknown size' }} bytes</p>
+            <div
+              v-for="(file, fileIndex) in assessment.attempt.attachments"
+              :key="`${file.id}-${file.filename}`"
+              class="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-default last:border-0"
+            >
+              <div class="min-w-0 flex-1">
+                <p class="text-sm font-medium break-words">{{ file.display_name || file.filename }}</p>
+                <p class="text-xs text-muted">
+                  {{ file.content_type || 'File' }} · {{ file.size || 'Unknown size' }} bytes
+                </p>
               </div>
-              <a v-if="file.downloadUrl" :href="file.downloadUrl" target="_blank" rel="noopener noreferrer" class="text-sm text-primary underline shrink-0">Open file</a>
-              <UBadge v-else color="warning" variant="subtle">{{ file.download_status }}</UBadge>
+              <div
+                v-if="file.download_status === 'archived'"
+                class="flex items-center gap-3 shrink-0"
+              >
+                <a
+                  :href="`/api/examiner/canvas-assessment/${encodeURIComponent(String(route.params.attemptId))}/attachments/${fileIndex}`"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="text-sm text-primary underline"
+                >Preview</a>
+                <a
+                  :href="`/api/examiner/canvas-assessment/${encodeURIComponent(String(route.params.attemptId))}/attachments/${fileIndex}?download=1`"
+                  class="text-sm text-primary underline"
+                >Download</a>
+              </div>
+              <UBadge v-else color="warning" variant="subtle">{{ file.download_status || 'Unavailable' }}</UBadge>
             </div>
           </div>
         </UCard>

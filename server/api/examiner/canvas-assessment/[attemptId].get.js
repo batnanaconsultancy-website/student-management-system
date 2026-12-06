@@ -123,26 +123,12 @@ export default defineEventHandler(async (event) => {
     latestResult = data
   }
 
-  const attachments = []
-  for (const file of attempt.attachments || []) {
-    let downloadUrl = null
-    let downloadStatus = file.download_status
-    if (file.storage_path && file.download_status === 'archived') {
-      if (!isCanvasEvidencePathForAttempt(file.storage_path, attempt)) {
-        downloadStatus = 'invalid_storage_path'
-      } else {
-        const { data, error } = await service.storage.from('canvas-submission-evidence')
-          .createSignedUrl(file.storage_path, 300)
-        if (!error) downloadUrl = data?.signedUrl || null
-        else downloadStatus = 'download_error'
-      }
-    }
-    attachments.push({
-      ...file,
-      download_status: downloadStatus,
-      downloadUrl,
-    })
-  }
+  const attachments = (attempt.attachments || []).map((file) => ({
+    ...file,
+    download_status: file.storage_path && file.download_status === 'archived'
+      ? (isCanvasEvidencePathForAttempt(file.storage_path, attempt) ? 'archived' : 'invalid_storage_path')
+      : file.download_status,
+  }))
 
   return {
     data: {
