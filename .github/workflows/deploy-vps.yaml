@@ -6,158 +6,329 @@ on:
       - main
   workflow_dispatch:
 
+# Queue deployments instead of cancelling an active production deployment.
 concurrency:
   group: sis-production-deploy
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   deploy:
-    name: Deploy to Hostinger VPS
+    name: Build and deploy SIS release
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
-      - name: Deploy over SSH with retry
+      - name: Deploy verified release over SSH
         env:
           VPS_DEPLOY_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+        shell: bash
         run: |
-          set -e
+          set -Eeuo pipefail
 
           KEY_FILE="$RUNNER_TEMP/vps_deploy_key"
-
           printf '%s\n' "$VPS_DEPLOY_KEY" > "$KEY_FILE"
           chmod 600 "$KEY_FILE"
 
-          cleanup() {
-            rm -f "$KEY_FILE"
-          }
+          trap 'rm -f "$KEY_FILE"' EXIT
 
-          trap cleanup EXIT
+          ssh \
+            -i "$KEY_FILE" \
+            -o StrictHostKeyChecking=no \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            root@31.97.34.52 'bash -s' << 'REMOTE_SCRIPT'
 
-          echo "== Testing SSH connection and deploying =="
+          set -Eeuo pipefail
 
-          for attempt in 1 2 3; do
-            echo ""
-            echo "=========================================="
-            echo "Deployment attempt $attempt of 3"
-            echo "=========================================="
+          REPO="/root/student-management-system"
+          RELEASES="/root/sis-releases"
+          CURRENT="/root/sis-current"
+          RUNTIME="/root/sis-runtime"
+          ECOSYSTEM="$RUNTIME/ecosystem.config.cjs"
+          LOCK="/var/lock/sis-deploy.lock"
 
-            if ssh \
-              -i "$KEY_FILE" \
-              -o StrictHostKeyChecking=no \
-              -o ConnectTimeout=30 \
-              -o ServerAliveInterval=15 \
-              -o ServerAliveCountMax=3 \
-              root@31.97.34.52 << 'REMOTE_SCRIPT'
-          set -e
+          mkdir -p "$RELEASES" "$RUNTIME"
 
-          cd /root/student-management-system
+          # Prevent overlapping deployments on the VPS.
+          exec 9>"$LOCK"
+          flock -w 600 9
 
-          echo "== Pulling latest code =="
+          cd "$REPO"
+
+          echo "===== CHECKING PRODUCTION CONFIGURATION ====="
+
+          test -f "$REPO/.env"
+          test "$(stat -c '%a' "$REPO/.env")" = "600"
+
+          echo "Production environment file is present and protected."
+
+          echo
+          echo "===== FETCHING LATEST MAIN ====="
+
           git fetch origin main
-          git reset --hard origin/main
 
-          DEPLOY_COMMIT="$(git rev-parse HEAD)"
-          DEPLOY_COMMIT_SHORT="$(git rev-parse --short HEAD)"
+          DEPLOY_COMMIT="$(git rev-parse origin/main)"
+          SHORT_COMMIT="$(git rev-parse --short "$DEPLOY_COMMIT")"
+          RELEASE="$RELEASES/$DEPLOY_COMMIT"
 
-          echo "== Deployed commit =="
-          echo "$DEPLOY_COMMIT"
-          git log -1 --oneline
+          echo "Target commit: $DEPLOY_COMMIT"
 
-          echo "== Cleaning Nuxt generated files =="
-          rm -rf .output
-          rm -rf .nuxt
-          rm -rf node_modules/.cache/nuxt
+          echo
+          echo "===== IDENTIFYING CURRENT PRODUCTION RELEASE ====="
 
-          echo "== Installing dependencies =="
-          npm install
+          if [ -L "$CURRENT" ]; then
+            PREVIOUS="$(readlink -f "$CURRENT")"
+          else
+            CURRENT_SCRIPT="$(pm2 jlist | node -e '
+              let data = "";
+              process.stdin.on("data", c => data += c);
+              process.stdin.on("end", () => {
+                const apps = JSON.parse(data);
+                const app = apps.find(x => x.name === "student-management-system");
+                console.log(app ? app.pm2_env.pm_exec_path : "");
+              });
+            ')"
 
-          echo "== Building Nuxt application =="
+            test -n "$CURRENT_SCRIPT"
+
+            # Existing PM2 script:
+            # repository/.output/server/index.mjs
+            # Three dirname operations resolve to the repository root.
+            PREVIOUS="$(dirname "$(dirname "$(dirname "$CURRENT_SCRIPT")")")"
+          fi
+
+          test -f "$PREVIOUS/.output/server/index.mjs"
+
+          echo "Previous release: $PREVIOUS"
+
+          if [ "$PREVIOUS" = "$RELEASE" ]; then
+            echo "Target commit is already active."
+            exit 0
+          fi
+
+          echo
+          echo "===== PREPARING ISOLATED RELEASE ====="
+
+          # Never delete the active release.
+          if [ -e "$RELEASE" ]; then
+            echo "Removing incomplete or inactive target release."
+            rm -rf -- "$RELEASE"
+          fi
+
+          mkdir -p "$RELEASE"
+
+          git archive "$DEPLOY_COMMIT" | tar -x -C "$RELEASE"
+
+          # Keep the production environment out of Git.
+          install -m 600 "$REPO/.env" "$RELEASE/.env"
+
+          echo
+          echo "===== INSTALLING DEPENDENCIES ====="
+
+          cd "$RELEASE"
+          npm ci
+
+          echo
+          echo "===== BUILDING RELEASE ====="
+
           NUXT_DEPLOYMENT_COMMIT="$DEPLOY_COMMIT" npm run build
 
-          echo "== Verifying production build =="
-          test -f .output/server/index.mjs
+          echo
+          echo "===== VERIFYING BUILD ====="
 
-          echo "Build output:"
-          ls -lh .output/server/index.mjs
+          test -f "$RELEASE/.output/server/index.mjs"
 
-          echo "== Checking build contains deployment identifier =="
-          if ! grep -R -q "$DEPLOY_COMMIT" .output/server; then
-            echo "ERROR: Deployment commit was not found in the production build."
+          if ! grep -R -q "$DEPLOY_COMMIT" "$RELEASE/.output/server"; then
+            echo "ERROR: Deployment commit is missing from the build."
             exit 1
           fi
 
-          echo "Build contains commit: $DEPLOY_COMMIT_SHORT"
+          echo "Build verified: $SHORT_COMMIT"
 
-          echo "== Restarting application =="
-          pm2 restart student-management-system --update-env
+          echo
+          echo "===== PREPARING PM2 CONFIGURATION ====="
 
-          echo "== Waiting for application to come online =="
-          sleep 5
+          cat > "$ECOSYSTEM" << 'PM2_CONFIG'
+          module.exports = {
+            apps: [{
+              name: "student-management-system",
+              script: "/root/sis-current/.output/server/index.mjs",
+              cwd: "/root/sis-current",
+              interpreter: "/usr/bin/node",
+              instances: 1,
+              exec_mode: "fork",
+              autorestart: true,
+              watch: false,
+              env: {
+                NODE_ENV: "production"
+              }
+            }]
+          };
+          PM2_CONFIG
 
-          echo "== Checking PM2 status =="
-          pm2 status student-management-system
+          chmod 600 "$ECOSYSTEM"
 
-          PM2_STATUS="$(pm2 jlist | node -e "
-          let data = '';
-          process.stdin.on('data', chunk => data += chunk);
-          process.stdin.on('end', () => {
-            const apps = JSON.parse(data);
-            const app = apps.find(x => x.name === 'student-management-system');
-            console.log(app ? app.pm2_env.status : 'missing');
-          });
-          ")"
+          echo
+          echo "===== SWITCHING RELEASE ====="
+
+          SWITCHED=0
+          SUCCESS=0
+
+          rollback() {
+            echo
+            echo "===== RESTORING PREVIOUS RELEASE ====="
+
+            set +e
+
+            if [ -n "$PREVIOUS" ] &&
+               [ -f "$PREVIOUS/.output/server/index.mjs" ]; then
+
+              ln -sfn "$PREVIOUS" "${CURRENT}.rollback"
+              mv -Tf "${CURRENT}.rollback" "$CURRENT"
+
+              pm2 delete student-management-system >/dev/null 2>&1
+              pm2 start "$ECOSYSTEM"
+
+              sleep 8
+
+              if curl -fsS https://sis.amsterdam.tech/ -o /dev/null; then
+                pm2 save
+                echo "Previous release restored successfully."
+                set -e
+                return 0
+              fi
+            fi
+
+            echo "CRITICAL: Automatic rollback could not be verified."
+            set -e
+            return 1
+          }
+
+          on_error() {
+            local status="$1"
+            local line="$2"
+
+            trap - ERR
+
+            echo "ERROR at deployment script line $line (exit $status)."
+
+            if [ "$SWITCHED" = "1" ] && [ "$SUCCESS" != "1" ]; then
+              rollback || true
+            fi
+
+            exit "$status"
+          }
+
+          # Any unexpected command failure after switching triggers rollback.
+          trap 'on_error "$?" "$LINENO"' ERR
+
+          ln -sfn "$RELEASE" "${CURRENT}.next"
+          mv -Tf "${CURRENT}.next" "$CURRENT"
+          SWITCHED=1
+
+          pm2 delete student-management-system >/dev/null 2>&1 || true
+          pm2 start "$ECOSYSTEM"
+
+          echo
+          echo "===== WAITING FOR APPLICATION ====="
+          sleep 8
+
+          echo
+          echo "===== VERIFYING PM2 ====="
+
+          PM2_STATUS="$(pm2 jlist | node -e '
+            let data = "";
+            process.stdin.on("data", c => data += c);
+            process.stdin.on("end", () => {
+              const apps = JSON.parse(data);
+              const app = apps.find(x => x.name === "student-management-system");
+              console.log(app ? app.pm2_env.status : "missing");
+            });
+          ')"
 
           if [ "$PM2_STATUS" != "online" ]; then
-            echo "ERROR: PM2 application is not online."
+            echo "ERROR: PM2 is not online."
+            rollback || true
+            SWITCHED=0
             exit 1
           fi
 
           echo "PM2 status: $PM2_STATUS"
 
-          echo "== Verifying running application build =="
-          DEPLOYMENT_INFO="$(curl -fsS https://sis.amsterdam.tech/api/deployment-info)"
+          echo
+          echo "===== VERIFYING ACTIVE RELEASE ====="
 
-          echo "Deployment endpoint response:"
-          echo "$DEPLOYMENT_INFO"
+          ACTIVE_RELEASE="$(readlink -f "$CURRENT")"
 
-          RUNNING_COMMIT="$(printf '%s' "$DEPLOYMENT_INFO" | node -e "
-          let data = '';
-          process.stdin.on('data', chunk => data += chunk);
-          process.stdin.on('end', () => {
-            const info = JSON.parse(data);
-            console.log(info.commit || '');
-          });
-          ")"
-
-          if [ "$RUNNING_COMMIT" != "$DEPLOY_COMMIT" ]; then
-            echo "ERROR: Running application commit does not match deployed commit."
-            echo "Expected: $DEPLOY_COMMIT"
-            echo "Running:  $RUNNING_COMMIT"
+          if [ "$ACTIVE_RELEASE" != "$RELEASE" ]; then
+            echo "ERROR: Active release path does not match target."
+            rollback || true
+            SWITCHED=0
             exit 1
           fi
 
-          echo "Running application matches deployed commit: $DEPLOY_COMMIT_SHORT"
+          echo
+          echo "===== VERIFYING PRODUCTION HOMEPAGE ====="
 
-          echo "== Deployment verification successful =="
+          if ! curl --retry 5 --retry-delay 2 --retry-connrefused \
+            -fsS https://sis.amsterdam.tech/ -o /dev/null; then
+            echo "ERROR: Homepage health check failed."
+            rollback || true
+            SWITCHED=0
+            exit 1
+          fi
+
+          echo
+          echo "===== VERIFYING RUNNING COMMIT ====="
+
+          DEPLOYMENT_INFO="$(curl --retry 5 --retry-delay 2 \
+            --retry-connrefused -fsS \
+            https://sis.amsterdam.tech/api/deployment-info)" || {
+              echo "ERROR: Deployment information endpoint failed."
+              rollback || true
+              SWITCHED=0
+              exit 1
+            }
+
+          RUNNING_COMMIT="$(printf '%s' "$DEPLOYMENT_INFO" | node -e '
+            let data = "";
+            process.stdin.on("data", c => data += c);
+            process.stdin.on("end", () => {
+              try {
+                console.log(JSON.parse(data).commit || "");
+              } catch {
+                console.log("");
+              }
+            });
+          ')"
+
+          if [ "$RUNNING_COMMIT" != "$DEPLOY_COMMIT" ]; then
+            echo "ERROR: Running commit does not match target."
+            echo "Expected: $DEPLOY_COMMIT"
+            echo "Actual: $RUNNING_COMMIT"
+            rollback || true
+            SWITCHED=0
+            exit 1
+          fi
+
+          echo "Running commit verified: $SHORT_COMMIT"
+
+          echo
+          echo "===== SAVING PM2 STARTUP CONFIGURATION ====="
+
+          pm2 save
+
+          SUCCESS=1
+          trap - ERR
+
+          echo
+          echo "===== DEPLOYMENT SUCCESSFUL ====="
+          echo "Commit: $SHORT_COMMIT"
+          echo "Release: $RELEASE"
+          echo "Previous release retained: $PREVIOUS"
+
           REMOTE_SCRIPT
-            then
-              echo ""
-              echo "=========================================="
-              echo "Deployment succeeded on attempt $attempt"
-              echo "=========================================="
-              exit 0
-            fi
-
-            if [ "$attempt" -lt 3 ]; then
-              echo ""
-              echo "Deployment attempt $attempt failed."
-              echo "Waiting 20 seconds before retrying..."
-              sleep 20
-            fi
-          done
-
-          echo ""
-          echo "=========================================="
-          echo "Deployment failed after 3 attempts."
-          echo "=========================================="
-          exit 1
