@@ -27,6 +27,7 @@ from inspect_meet_email import (
     list_all_matching_messages,
     make_credentials,
     parse_meeting_datetime,
+    parse_meeting_datetime_from_title,
     required_env,
 )
 
@@ -300,29 +301,14 @@ def collect_meetings(gmail, sheets, cutoff):
             sheet_title = (
                 metadata.get("properties", {}).get("title", "")
             )
-            title_match = re.match(
-                r"^\s*(\d{4}-\d{2}-\d{2})\s+"
-                r"(\d{1,2}:\d{2})(?:\s|$)",
-                sheet_title
-            )
+            meeting_at = parse_meeting_datetime_from_title(sheet_title)
 
-            if not title_match:
+            if meeting_at is None:
                 raise RuntimeError(
                     f"Subject has no usable date/time and spreadsheet "
-                    f"title has no leading timestamp: {sheet_title!r}; "
+                    f"title has no usable date/time: {sheet_title!r}; "
                     f"message ID: {message.get('id', 'unknown')}"
                 )
-
-            try:
-                meeting_at = datetime.strptime(
-                    f"{title_match.group(1)} {title_match.group(2)}",
-                    "%Y-%m-%d %H:%M"
-                ).replace(tzinfo=ZoneInfo("Europe/Amsterdam"))
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"Invalid date/time in attendance spreadsheet title: "
-                    f"{sheet_title!r}"
-                ) from exc
 
             print(
                 f"Used spreadsheet-title timestamp for message "

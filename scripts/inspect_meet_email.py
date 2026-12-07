@@ -232,6 +232,41 @@ def find_attendance_sheet_id(html_body, plain_body):
     return None
 
 
+def parse_meeting_datetime_from_title(title):
+    """
+    Parse a spreadsheet title using the full Meet datetime parser.
+
+    Preserve compatibility with older spreadsheet titles beginning
+    with YYYY-MM-DD HH:MM, where the timestamp is Amsterdam local time.
+    """
+
+    parsed = parse_meeting_datetime(title)
+    if parsed is not None:
+        return parsed
+
+    slash = chr(92)
+    pattern = (
+        "^" + slash + "s*("
+        + slash + "d{4}-" + slash + "d{2}-" + slash + "d{2})"
+        + slash + "s+("
+        + slash + "d{1,2}:" + slash + "d{2})"
+        + "(?:" + slash + "s|$)"
+    )
+
+    match = re.match(pattern, str(title or ""))
+
+    if not match:
+        return None
+
+    try:
+        return datetime.strptime(
+            f"{match.group(1)} {match.group(2)}",
+            "%Y-%m-%d %H:%M",
+        ).replace(tzinfo=AMSTERDAM)
+    except ValueError:
+        return None
+
+
 def parse_meeting_datetime(subject):
     """
     Parse both numeric Google Meet subjects and legacy Meeting records

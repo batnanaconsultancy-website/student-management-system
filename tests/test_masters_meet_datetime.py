@@ -38,7 +38,10 @@ sys.modules["googleapiclient"] = googleapiclient
 sys.modules["googleapiclient.discovery"] = discovery
 sys.modules["googleapiclient.errors"] = errors
 
-from inspect_meet_email import parse_meeting_datetime
+from inspect_meet_email import (
+    parse_meeting_datetime,
+    parse_meeting_datetime_from_title,
+)
 
 
 AMSTERDAM = ZoneInfo("Europe/Amsterdam")
@@ -55,6 +58,34 @@ class MastersMeetDatetimeTests(unittest.TestCase):
         self.assertEqual(
             result,
             datetime(2026, 12, 6, 10, 56, tzinfo=AMSTERDAM),
+        )
+
+    def test_spreadsheet_title_with_descriptive_prefix_and_gmt_offset(self):
+        result = parse_meeting_datetime_from_title(
+            "Professional &amp; Academic Communication Supervision "
+            "– 2026/12/06 12:56 GMT+03:00 – Attendance"
+        )
+
+        self.assertEqual(
+            result,
+            datetime(2026, 12, 6, 10, 56, tzinfo=AMSTERDAM),
+        )
+
+    def test_legacy_leading_spreadsheet_title_timestamp(self):
+        result = parse_meeting_datetime_from_title(
+            "2026-12-06 12:56 Attendance"
+        )
+
+        self.assertEqual(
+            result,
+            datetime(2026, 12, 6, 12, 56, tzinfo=AMSTERDAM),
+        )
+
+    def test_spreadsheet_title_without_a_valid_timestamp_is_rejected(self):
+        self.assertIsNone(
+            parse_meeting_datetime_from_title(
+                "Professional &amp; Academic Communication Supervision – Attendance"
+            )
         )
 
     def test_numeric_hyphen_date_without_timezone(self):
