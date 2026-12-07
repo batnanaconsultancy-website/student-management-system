@@ -5,6 +5,12 @@ on:
     - cron: '17 6 * * *'
       timezone: Europe/Amsterdam
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate reports without writing to Supabase"
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -43,4 +49,11 @@ jobs:
           MEET_ATTENDANCE_START: ${{ vars.MEET_ATTENDANCE_START }}
         run: |
           python -m py_compile scripts/inspect_meet_email.py scripts/sync_masters_attendance.py
-          python scripts/sync_masters_attendance.py
+          python tests/test_masters_meet_datetime.py
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            echo "Running READ-ONLY attendance validation."
+            python scripts/sync_masters_attendance.py --dry-run
+          else
+            echo "Running attendance synchronization."
+            python scripts/sync_masters_attendance.py
+          fi
