@@ -20,6 +20,7 @@ Optional:
 """
 
 import os
+import html
 import re
 import sys
 import base64
@@ -41,7 +42,7 @@ SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 
 GMAIL_QUERY = (
     'from:meetings-noreply@google.com '
-    'subject:"Meeting records"'
+    '{subject:"Meeting records" subject:Attendance}'
 )
 
 ATTENDEE_RANGE = "Attendees!A1:F"
@@ -233,15 +234,86 @@ def find_attendance_sheet_id(html_body, plain_body):
 
 def parse_meeting_datetime(subject):
     """
-    Parse subjects such as:
-      Meeting records: 11 Aug 2026 at 6:58 PM CEST
-      Meeting records: 6 May 2026 at 1:01 PM GMT-03:00
-      Meeting records: 25 Feb 2026 at 11:56 AM EST
+    Parse both numeric Google Meet subjects and legacy Meeting records
+    subjects. Returned datetimes are converted to Amsterdam time.
     """
 
+    BS = chr(92)
+    subject = html.unescape(str(subject or "")).replace(chr(160), " ")
+
+    # Numeric date: YYYY/MM/DD or YYYY-MM-DD, followed by 24-hour time.
+    numeric_pattern = (
+        "(?<!" + BS + "d)"
+        + "(" + BS + "d{4})[/-]"
+        + "(" + BS + "d{1,2})[/-]"
+        + "(" + BS + "d{1,2})"
+        + "[ T]+"
+        + "(" + BS + "d{1,2}):(" + BS + "d{2})"
+        + "(?:" + BS + "s*(GMT|UTC)([+-])"
+        + "(" + BS + "d{2}):?(" + BS + "d{2})"
+        + "|" + BS + "s+([A-Z]{2,5}))?"
+    )
+
+    numeric_match = re.search(
+        numeric_pattern,
+        subject,
+        re.IGNORECASE,
+    )
+
+    if numeric_match:
+        (
+            year, month, day, hour, minute,
+            offset_zone, offset_sign, offset_hour,
+            offset_minute, named_zone,
+        ) = numeric_match.groups()
+
+        try:
+            parsed = datetime(
+                int(year),
+                int(month),
+                int(day),
+                int(hour),
+                int(minute),
+            )
+        except ValueError:
+            return None
+
+        zone_text = (named_zone or "").upper()
+
+        if offset_zone:
+            hours = int(offset_hour)
+            minutes = int(offset_minute)
+
+            if hours > 23 or minutes > 59:
+                return None
+
+            offset = timedelta(hours=hours, minutes=minutes)
+
+            if offset_sign == "-":
+                offset = -offset
+
+            tz = timezone(offset)
+
+        elif zone_text:
+            tz = TIMEZONES.get(zone_text)
+            if tz is None:
+                return None
+        else:
+            tz = AMSTERDAM
+
+        return parsed.replace(tzinfo=tz).astimezone(AMSTERDAM)
+
+    # Original Google Meet subject format.
+    legacy_pattern = (
+        "Meeting records:" + BS + "s*(.*?)"
+        + BS + "s+at" + BS + "s+"
+        + "(" + BS + "d{1,2}:" + BS + "d{2}"
+        + BS + "s*[AP]M)"
+        + BS + "s*(.*?)" + BS + "s*$"
+    )
+
     match = re.search(
-        r"Meeting records:\s*(.*?)\s+at\s+"
-        r"(\d{1,2}:\d{2}\s*[AP]M)\s*(.*?)\s*$",
+        legacy_pattern,
         subject,
         re.IGNORECASE,
     )
@@ -251,11 +323,18 @@ def parse_meeting_datetime(subject):
 
     date_text = match.group(1).strip()
     date_text = re.sub(
-    r"\bSept\b", "Sep", date_text, flags=re.IGNORECASE
+        BS + "bSept" + BS + "b",
+        "Sep",
+        date_text,
+        flags=re.IGNORECASE,
     )
+
     time_text = re.sub(
-        r"\s+", " ", match.group(2).strip()
+        BS + "s+",
+        " ",
+        match.group(2).strip(),
     ).upper()
+
     zone_text = match.group(3).strip().upper()
 
     parsed_date = None
@@ -267,9 +346,7 @@ def parse_meeting_datetime(subject):
         "%B %d, %Y",
     ):
         try:
-            parsed_date = datetime.strptime(
-                date_text, fmt
-            ).date()
+            parsed_date = datetime.strptime(date_text, fmt).date()
             break
         except ValueError:
             continue
@@ -279,7 +356,8 @@ def parse_meeting_datetime(subject):
 
     try:
         parsed_time = datetime.strptime(
-            time_text, "%I:%M %p"
+            time_text,
+            "%I:%M %p",
         ).time()
     except ValueError:
         return None
@@ -287,21 +365,33 @@ def parse_meeting_datetime(subject):
     tz = TIMEZONES.get(zone_text)
 
     if tz is None:
+        offset_pattern = (
+            "(?:GMT|UTC)([+-])"
+            + BS + "d{2}:?" + BS + "d{2}"
+        )
+
         offset_match = re.fullmatch(
-            r"(?:GMT|UTC)([+-])(\d{2}):?(\d{2})",
+            offset_pattern,
             zone_text,
         )
 
         if offset_match:
-            hours = int(offset_match.group(2))
-            minutes = int(offset_match.group(3))
-
-            offset = timedelta(
-                hours=hours,
-                minutes=minutes,
+            parts = re.fullmatch(
+                "(?:GMT|UTC)([+-])("
+                + BS + "d{2}):?("
+                + BS + "d{2})",
+                zone_text,
             )
 
-            if offset_match.group(1) == "-":
+            hours = int(parts.group(2))
+            minutes = int(parts.group(3))
+
+            if hours > 23 or minutes > 59:
+                return None
+
+            offset = timedelta(hours=hours, minutes=minutes)
+
+            if parts.group(1) == "-":
                 offset = -offset
 
             tz = timezone(offset)
