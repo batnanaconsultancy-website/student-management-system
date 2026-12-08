@@ -10,6 +10,7 @@ const loading = ref(true)
 const requesting = ref(false)
 const savingReview = ref(false)
 const publishing = ref(false)
+const correctionRevision = ref(false)
 const approvedScore = ref<number | null>(null)
 const approvedGrade = ref('')
 const examinerFeedback = ref('')
@@ -17,10 +18,28 @@ const assessment = ref<any>(null)
 const criteriaEditor = ref<any[]>([])
 
 const criteriaTotalScore = computed(() => {
-  const total = criteriaEditor.value.reduce((sum, item) => {
-    const score = Number(item.score)
-    return sum + (Number.isFinite(score) ? score : 0)
-  }, 0)
+  if (!criteriaEditor.value.length) return null
+
+  let total = 0
+  for (const item of criteriaEditor.value) {
+    const rawScore = item.score
+    const score = Number(rawScore)
+    const maximum = Number(item.max_score)
+
+    if (
+      rawScore === null ||
+      rawScore === undefined ||
+      (typeof rawScore === 'string' && rawScore.trim() === '') ||
+      !Number.isFinite(score) ||
+      !Number.isFinite(maximum) ||
+      maximum <= 0 ||
+      score < 0 ||
+      score > maximum
+    ) return null
+
+    total += score
+  }
+
   return Number(total.toFixed(4))
 })
 
@@ -62,7 +81,7 @@ function initializeExaminerCriteria(data: any) {
         criterion_name: String(item.description || item.long_description || `Criterion ${index + 1}`),
         description: String(item.long_description || item.description || ''),
         max_score: ratingMaximum > 0 ? ratingMaximum : declaredMaximum,
-        score: Number(ai?.score ?? 0),
+        score: ai?.score === null || ai?.score === undefined ? null : Number(ai.score),
         evidence: String(ai?.evidence || ''),
         feedback: String(ai?.feedback || ''),
         ratings: ratings.map((rating: any) => ({
@@ -82,7 +101,7 @@ function initializeExaminerCriteria(data: any) {
         criterion_name: String(item.criterion_name || `Criterion ${index + 1}`),
         description: String(item.description || ''),
         max_score: Number(item.max_score),
-        score: Number(ai?.score ?? 0),
+        score: ai?.score === null || ai?.score === undefined ? null : Number(ai.score),
         evidence: String(ai?.evidence || ''),
         feedback: String(ai?.feedback || ''),
         ratings: [],
@@ -118,7 +137,11 @@ function initializeExaminerCriteria(data: any) {
       criterion_name: String(previous.criterion_name ?? item.criterion_name),
       description: String(previous.description ?? item.description),
       max_score: Number(previous.max_score ?? item.max_score),
-      score: Number(previous.score ?? item.score),
+      score: previous.score === null
+        ? null
+        : previous.score === undefined
+          ? item.score
+          : Number(previous.score),
       evidence: String(previous.evidence ?? item.evidence),
       feedback: String(previous.feedback ?? item.feedback),
     }
@@ -130,7 +153,10 @@ async function loadAssessment() {
   try {
     const response: any = await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}`)
     assessment.value = response?.data || null
+    correctionRevision.value = false
+
     criteriaEditor.value = initializeExaminerCriteria(assessment.value)
+
     const latestResultId = String(assessment.value?.latestResult?.id ?? '')
     const latestReview = assessment.value?.latestReview
       && String(assessment.value.latestReview.grading_result_id ?? '') === latestResultId
@@ -141,15 +167,12 @@ async function loadAssessment() {
       ? assessment.value.latestApprovedReview
       : null
 
-    approvedScore.value = criteriaEditor.value.length
-      ? criteriaTotalScore.value
-      : (
-      latestReview?.review_score ??
-      latestReview?.approved_score ??
-      latestApprovedReview?.approved_score ??
-      assessment.value?.latestResult?.suggested_score ??
-      null
-      )
+    approvedScore.value = criteriaTotalScore.value
+      ?? latestReview?.review_score
+      ?? latestReview?.approved_score
+      ?? latestApprovedReview?.approved_score
+      ?? assessment.value?.latestResult?.suggested_score
+      ?? null
 
     approvedGrade.value =
       latestReview?.review_grade ??
@@ -171,20 +194,46 @@ async function loadAssessment() {
 }
 
 async function saveExaminerReview(status: 'draft' | 'approved') {
-  if (!assessment.value?.latestResult?.id) return
+  const latestResultId = String(assessment.value?.latestResult?.id ?? '')
+  const approvedResultId = String(assessment.value?.latestApprovedReview?.grading_result_id ?? '')
+
+  const gradingResultId = correctionRevision.value
+    ? approvedResultId
+    : assessment.value?.latestReview?.status === 'draft'
+      && String(assessment.value.latestReview.grading_result_id ?? '') === latestResultId
+        ? latestResultId
+        : latestResultId
+
+  if (!gradingResultId || (correctionRevision.value && gradingResultId !== latestResultId)) {
+    showError(
+      'Cannot save review',
+      'The approved review belongs to a different AI grading result. A correction revision cannot safely reuse the currently displayed criteria.',
+    )
+    return
+  }
+
   if (!criteriaEditor.value.length) {
     showError('Cannot save Examiner review', 'No valid Canvas or AI-generated criteria are available.')
     return
   }
 
   const score = criteriaTotalScore.value
+  if (score === null) {
+    showError(
+      'Incomplete criterion review',
+      'Enter a valid score between zero and the maximum for every criterion before saving or approving.',
+    )
+    return
+  }
+
   approvedScore.value = score
   savingReview.value = true
+
   try {
     await $fetch(`/api/examiner/canvas-assessment/${route.params.attemptId}/review`, {
       method: 'POST',
       body: {
-        gradingResultId: assessment.value.latestResult.id,
+        gradingResultId,
         status,
         score,
         grade: approvedGrade.value,
@@ -192,6 +241,7 @@ async function saveExaminerReview(status: 'draft' | 'approved') {
         criteria: criteriaEditor.value,
       },
     })
+
     showSuccess(status === 'approved' ? 'Grade approved' : 'Review saved', status === 'approved'
       ? 'The approved grade is ready for explicit publishing to Canvas.'
       : 'Your Examiner review has been saved as a draft.')
@@ -253,7 +303,13 @@ onMounted(loadAssessment)
 </script>
 
 <template>
-  <UDashboardPanel id="canvas-examiner-assessment">
+  <UDashboardPanel
+    id="canvas-examiner-assessment"
+    :ui="{
+      root: 'h-full min-h-0 overflow-hidden',
+      body: 'min-h-0 overflow-y-auto [&>*]:shrink-0',
+    }"
+  >
     <template #header>
       <UDashboardNavbar title="Canvas Assessment">
         <template #leading>
@@ -313,20 +369,40 @@ onMounted(loadAssessment)
             <h3 class="font-semibold text-highlighted">Submission evidence</h3>
             <UBadge color="neutral" variant="subtle">Captured {{ formatDate(assessment.attempt.captured_at) }}</UBadge>
           </div>
-          <div v-if="assessment.attempt.body" class="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">{{ assessment.attempt.body }}</div>
+          <div v-if="assessment.attempt.bodyText" class="prose prose-sm dark:prose-invert max-w-none whitespace-pre-wrap">{{ assessment.attempt.bodyText }}</div>
           <p v-else class="text-sm text-muted">No text body was included in this Canvas attempt.</p>
           <p v-if="assessment.attempt.url" class="text-sm mt-3">
             <a :href="assessment.attempt.url" target="_blank" rel="noopener noreferrer" class="text-primary underline">Open submitted URL</a>
           </p>
           <div v-if="assessment.attempt.attachments?.length" class="mt-4 border-t border-default pt-3">
             <h4 class="text-sm font-medium text-highlighted mb-2">Attachments</h4>
-            <div v-for="file in assessment.attempt.attachments" :key="`${file.id}-${file.filename}`" class="flex items-center justify-between gap-3 py-2">
-              <div class="min-w-0">
-                <p class="text-sm truncate">{{ file.display_name || file.filename }}</p>
-                <p class="text-xs text-muted">{{ file.content_type || 'File' }} · {{ file.size || 'Unknown size' }} bytes</p>
+            <div
+              v-for="(file, fileIndex) in assessment.attempt.attachments"
+              :key="`${file.id}-${file.filename}`"
+              class="flex flex-wrap items-center justify-between gap-3 py-3 border-b border-default last:border-0"
+            >
+              <div class="min-w-0 flex-1">
+                <p class="text-sm font-medium break-words">{{ file.display_name || file.filename }}</p>
+                <p class="text-xs text-muted">
+                  {{ file.content_type || 'File' }} · {{ file.size || 'Unknown size' }} bytes
+                </p>
               </div>
-              <a v-if="file.downloadUrl" :href="file.downloadUrl" target="_blank" rel="noopener noreferrer" class="text-sm text-primary underline shrink-0">Open file</a>
-              <UBadge v-else color="warning" variant="subtle">{{ file.download_status }}</UBadge>
+              <div
+                v-if="file.download_status === 'archived'"
+                class="flex items-center gap-3 shrink-0"
+              >
+                <a
+                  :href="`/api/examiner/canvas-assessment/${encodeURIComponent(String(route.params.attemptId))}/attachments/${fileIndex}`"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="text-sm text-primary underline"
+                >Preview</a>
+                <a
+                  :href="`/api/examiner/canvas-assessment/${encodeURIComponent(String(route.params.attemptId))}/attachments/${fileIndex}?download=1`"
+                  class="text-sm text-primary underline"
+                >Download</a>
+              </div>
+              <UBadge v-else color="warning" variant="subtle">{{ file.download_status || 'Unavailable' }}</UBadge>
             </div>
           </div>
         </UCard>
@@ -486,11 +562,32 @@ onMounted(loadAssessment)
                   {{ assessment.latestPublishJob.last_error }}
                 </p>
               </div>
+              <div
+                v-if="assessment.latestReview?.status === 'approved'
+                  && String(assessment.latestApprovedReview?.grading_result_id ?? '') === String(assessment.latestResult?.id ?? '')"
+                class="border-t border-default pt-3"
+              >
+                <UButton
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-file-pen-line"
+                  :disabled="correctionRevision"
+                  @click="correctionRevision = true"
+                >
+                  Create correction revision
+                </UButton>
+                <p class="text-xs text-muted mt-2">
+                  This starts a new review using the approved review as its basis. The existing approval and its Canvas publication record remain unchanged. A newly approved correction must be published separately.
+                </p>
+              </div>
             </div>
 
-            <div v-if="assessment.latestResult" class="space-y-3 border-t border-default pt-4">
+            <div
+              v-if="assessment.latestResult && (assessment.latestReview?.status !== 'approved' || correctionRevision)"
+              class="space-y-3 border-t border-default pt-4"
+            >
               <div>
-                <h4 class="text-sm font-semibold text-highlighted">Examiner decision</h4>
+                <h4 class="text-sm font-semibold text-highlighted">{{ correctionRevision ? "Correction revision" : "Examiner decision" }}</h4>
                 <p class="text-xs text-muted mt-1">
                   Edit the assessment criteria and scores. The original Canvas rubric and AI suggestion remain unchanged.
                 </p>
@@ -613,10 +710,11 @@ onMounted(loadAssessment)
                 </div>
               </div>
 
+
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <UFormField label="Total criterion score">
                   <UInput
-                    :model-value="criteriaTotalScore"
+                    :model-value="criteriaTotalScore ?? ''"
                     type="number"
                     readonly
                     class="w-full"

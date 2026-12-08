@@ -8,24 +8,61 @@ export default defineEventHandler(async (event) => {
   const attemptId = getRouterParam(event, 'attemptId')
   const { examiner, attempt } = await requireCanvasAssessmentAttempt(event, supabase, attemptId)
   const body = await readBody(event)
+
   const resultId = String(body?.gradingResultId || '')
   const status = body?.status ?? 'draft'
+
   if (!['draft', 'approved'].includes(status)) {
     throw createError({ statusCode: 400, statusMessage: 'Status must be draft or approved.' })
   }
-  const score = body?.score === null || body?.score === '' || body?.score === undefined
+  if (!resultId) {
+    throw createError({ statusCode: 400, statusMessage: 'gradingResultId is required.' })
+  }
+
+  const score = body?.score === null || body?.score === undefined || body?.score === ''
     ? null
     : Number(body.score)
+
+  if (score === null || !Number.isFinite(score) || score < 0) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'A finite, non-negative overall score is required for every Examiner review.',
+    })
+  }
+
+  if (!Array.isArray(body?.criteria) || !body.criteria.length) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: 'Examiner criteria are required. Review every criterion before saving.',
+    })
+  }
+
+  // Reject null and blank values before numeric coercion. Number(null) and
+  // Number('') both become zero, which must not count as an entered score.
+  for (const criterion of body.criteria) {
+    for (const field of ['score', 'max_score']) {
+      const value = criterion?.[field]
+      if (
+        value === null ||
+        value === undefined ||
+        (typeof value === 'string' && value.trim() === '')
+      ) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: `Every criterion requires a valid ${field === 'score' ? 'score' : 'maximum score'}.`,
+        })
+      }
+      if (!Number.isFinite(Number(value))) {
+        throw createError({
+          statusCode: 400,
+          statusMessage: `Every criterion requires a finite ${field === 'score' ? 'score' : 'maximum score'}.`,
+        })
+      }
+    }
+  }
+
   const grade = body?.grade == null ? null : String(body.grade).trim()
   const feedback = body?.feedback == null ? null : String(body.feedback)
-
-  if (!resultId) throw createError({ statusCode: 400, statusMessage: 'gradingResultId is required.' })
-  if (score === null) {
-    throw createError({ statusCode: 400, statusMessage: 'An overall score is required for every Examiner review.' })
-  }
-  if (!Number.isFinite(score) || score < 0) {
-    throw createError({ statusCode: 400, statusMessage: 'Score must be a non-negative number.' })
-  }
 
   const service = await serverSupabaseServiceRole(event)
   const { data: result, error: resultError } = await service
@@ -33,6 +70,7 @@ export default defineEventHandler(async (event) => {
     .select('id, submission_attempt_id, job_id, rubric_version_id, criterion_feedback, raw_response')
     .eq('id', resultId)
     .maybeSingle()
+
   if (resultError) throw createError({ statusCode: 500, statusMessage: resultError.message })
   if (!result || result.submission_attempt_id !== attempt.id) {
     throw createError({ statusCode: 404, statusMessage: 'AI grading result not found for this attempt.' })
@@ -47,7 +85,6 @@ export default defineEventHandler(async (event) => {
   if (gradingJobError) {
     throw createError({ statusCode: 500, statusMessage: gradingJobError.message })
   }
-
   if (
     !gradingJob ||
     gradingJob.submission_attempt_id !== attempt.id ||
@@ -59,14 +96,28 @@ export default defineEventHandler(async (event) => {
     })
   }
 
-  const assignmentLookup = await service.from('canvas_assignments')
+  const { data: assignment, error: assignmentError } = await service
+    .from('canvas_assignments')
     .select('points_possible')
     .eq('canvas_course_id', attempt.canvas_course_id)
     .eq('canvas_assignment_id', attempt.canvas_assignment_id)
     .maybeSingle()
 
-  if (assignmentLookup.error) {
-    throw createError({ statusCode: 500, statusMessage: assignmentLookup.error.message })
+  if (assignmentError) {
+    throw createError({ statusCode: 500, statusMessage: assignmentError.message })
+  }
+
+  const maximum = Number(assignment?.points_possible)
+  if (
+    !assignment ||
+    assignment.points_possible === null ||
+    !Number.isFinite(maximum) ||
+    maximum < 0
+  ) {
+    throw createError({
+      statusCode: 409,
+      statusMessage: 'The Canvas assignment maximum score is unavailable. Criteria cannot be saved until it is verified.',
+    })
   }
 
   let rubricSnapshot = null
@@ -78,9 +129,7 @@ export default defineEventHandler(async (event) => {
       .eq('canvas_assignment_id', attempt.canvas_assignment_id)
       .maybeSingle()
 
-    if (error) {
-      throw createError({ statusCode: 500, statusMessage: error.message })
-    }
+    if (error) throw createError({ statusCode: 500, statusMessage: error.message })
     if (!data) {
       throw createError({
         statusCode: 409,
@@ -90,22 +139,19 @@ export default defineEventHandler(async (event) => {
     rubricSnapshot = data.rubric
   }
 
-  const assignment = assignmentLookup.data
-  const maximum = Number(assignment?.points_possible)
-  if (!assignment || assignment.points_possible === null || !Number.isFinite(maximum) || maximum < 0) {
-    throw createError({
-      statusCode: 409,
-      statusMessage: 'The Canvas assignment maximum score is unavailable. Criteria cannot be saved until it is verified.',
-    })
-  }
+  // The stored Canvas rubric snapshot is normally { rubric: [...] };
+  // the validator expects the criteria array itself.
+  const canonicalRubric = Array.isArray(rubricSnapshot)
+    ? rubricSnapshot
+    : Array.isArray(rubricSnapshot?.rubric)
+      ? rubricSnapshot.rubric
+      : null
 
   let validatedCriteria
   try {
     validatedCriteria = validateCanvasExaminerCriteria(
-      body?.criteria,
-      Array.isArray(rubricSnapshot)
-        ? rubricSnapshot
-        : rubricSnapshot?.rubric,
+      body.criteria,
+      canonicalRubric,
       {
         ...(result.raw_response || {}),
         criterion_feedback: result.criterion_feedback,
@@ -125,7 +171,6 @@ export default defineEventHandler(async (event) => {
       statusMessage: `The overall score must equal the sum of criterion scores (${criteriaScore}).`,
     })
   }
-
 
   const { data: reviewResult, error } = await service.rpc(
     'create_canvas_examiner_review',
@@ -148,7 +193,9 @@ export default defineEventHandler(async (event) => {
         ? 400
         : error.code === 'P0002'
           ? 404
-          : 500
+          : error.code === '42501'
+            ? 403
+            : 500
 
     throw createError({
       statusCode,
@@ -157,7 +204,6 @@ export default defineEventHandler(async (event) => {
   }
 
   const review = reviewResult?.review
-
   if (!review) {
     throw createError({
       statusCode: 500,

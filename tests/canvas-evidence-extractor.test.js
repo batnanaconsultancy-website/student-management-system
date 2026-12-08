@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import JSZip from 'jszip'
-import { extractCanvasSubmissionEvidence } from '../server/utils/canvasEvidenceExtractor.js'
+import {
+  extractCanvasSubmissionEvidence,
+  extractCanvasAttachmentPreview,
+} from '../server/utils/canvasEvidenceExtractor.js'
 
 test('extracts text from an archived plain-text attachment', async () => {
   const result = await extractCanvasSubmissionEvidence({
@@ -107,6 +110,70 @@ test('extracts text from a real PDF fixture', async () => {
 
   assert.equal(result.files[0].status, 'extracted')
   assert.match(result.text, /PDF evidence: project evaluates solution/i)
+})
+
+
+test('includes a real PDF as visual evidence even when its selectable text is empty', async () => {
+  const pdf = await readFile(new URL('./fixtures/sample.pdf', import.meta.url))
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'scanned.pdf',
+      download_status: 'archived',
+      storage_path: 'attempt-1/scanned.pdf',
+    }],
+    downloadFile: async () => pdf,
+  })
+
+  assert.ok(result.visualEvidence.length >= 1)
+  assert.equal(result.visualEvidence[0].kind, 'pdf')
+  assert.equal(result.visualEvidence[0].mimeType, 'application/pdf')
+  assert.equal(result.visualEvidence[0].filename, 'scanned.pdf')
+  assert.ok(result.visualEvidence[0].data.length > 0)
+})
+
+test('recognises standalone PNG images by their byte signature', async () => {
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XioAAAAASUVORK5CYII=', 'base64')
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'diagram.png',
+      download_status: 'archived',
+      storage_path: 'attempt-1/diagram.png',
+    }],
+    downloadFile: async () => png,
+  })
+
+  assert.equal(result.files[0].status, 'visual_only')
+  assert.equal(result.visualEvidence.length, 1)
+  assert.equal(result.visualEvidence[0].kind, 'image')
+  assert.equal(result.visualEvidence[0].mimeType, 'image/png')
+  assert.equal(result.extractedFileCount, 1)
+  assert.equal(result.unreadableFileCount, 0)
+})
+
+test('extracts embedded PNG images from DOCX media entries', async () => {
+  const original = await readFile(new URL('./fixtures/sample.docx', import.meta.url))
+  const zip = await JSZip.loadAsync(original)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XioAAAAASUVORK5CYII=', 'base64')
+  zip.file('word/media/diagram.png', png)
+  const docx = await zip.generateAsync({ type: 'nodebuffer' })
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'report-with-diagram.docx',
+      download_status: 'archived',
+      storage_path: 'attempt-1/report-with-diagram.docx',
+    }],
+    downloadFile: async () => docx,
+  })
+
+  assert.equal(result.files[0].status, 'extracted')
+  assert.match(result.text, /DOCX evidence/i)
+  assert.equal(result.visualEvidence.length, 1)
+  assert.equal(result.visualEvidence[0].kind, 'image')
+  assert.equal(result.visualEvidence[0].mimeType, 'image/png')
+  assert.match(result.visualEvidence[0].filename, /word\/media\/diagram\.png/)
 })
 
 test('extracts text from a real DOCX fixture', async () => {
@@ -216,4 +283,119 @@ test('rejects a DOCX archive exceeding the expanded-size limit before Mammoth ex
   assert.match(result.files[0].message, /total expanded-size extraction limit/)
   assert.equal(result.extractedFileCount, 0)
   assert.equal(result.text, '')
+})
+
+
+test('extracts text from an ODT attachment', async () => {
+  const zip = new JSZip()
+  zip.file(
+    'content.xml',
+    '<?xml version="1.0"?><document><body><p>ODT evidence: project outcomes are documented.</p></body></document>',
+  )
+  const odt = await zip.generateAsync({ type: 'nodebuffer' })
+
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'submission.odt',
+      download_status: 'archived',
+      storage_path: 'attempt-1/submission.odt',
+    }],
+    downloadFile: async () => odt,
+  })
+
+  assert.equal(result.files[0].status, 'extracted')
+  assert.match(result.text, /ODT evidence: project outcomes are documented/)
+})
+
+test('extracts text from an RTF attachment', async () => {
+  const result = await extractCanvasSubmissionEvidence({
+    attachments: [{
+      filename: 'submission.rtf',
+      download_status: 'archived',
+      storage_path: 'attempt-1/submission.rtf',
+    }],
+    downloadFile: async () => Buffer.from(
+      String.raw`{\rtf1\ansi Project evidence\par The solution was tested.}`,
+      'latin1',
+    ),
+  })
+
+  assert.equal(result.files[0].status, 'extracted')
+  assert.match(result.text, /Project evidence/)
+  assert.match(result.text, /The solution was tested/)
+})
+
+test('previews ODT documents as extracted text', async () => {
+  const zip = new JSZip()
+  zip.file(
+    'content.xml',
+    '<document><p>Preview of the ODT submission.</p></document>',
+  )
+  const odt = await zip.generateAsync({ type: 'nodebuffer' })
+
+  const preview = await extractCanvasAttachmentPreview(odt, 'submission.odt')
+
+  assert.match(preview, /Preview of the ODT submission/)
+})
+
+test('previews RTF documents as extracted text', async () => {
+  const rtf = Buffer.from(
+    String.raw`{\rtf1\ansi Examiner preview text\par Second paragraph.}`,
+    'latin1',
+  )
+
+  const preview = await extractCanvasAttachmentPreview(rtf, 'submission.rtf')
+
+  assert.match(preview, /Examiner preview text/)
+  assert.match(preview, /Second paragraph/)
+})
+
+test('converts HTML previews to plain text and removes scripts and styles', async () => {
+  const html = Buffer.from(
+    '<html><head><style>.secret { display:none }</style></head>' +
+    '<body><h1>Visible title</h1><p>Visible &amp; readable text.</p>' +
+    '<script>alert("must not appear")</script></body></html>',
+    'utf8',
+  )
+
+  const preview = await extractCanvasAttachmentPreview(html, 'submission.html')
+
+  assert.match(preview, /Visible title/)
+  assert.match(preview, /Visible & readable text/)
+  assert.doesNotMatch(preview, /alert/)
+  assert.doesNotMatch(preview, /must not appear/)
+  assert.doesNotMatch(preview, /secret/)
+})
+
+test('previews source-code attachments as text without executing them', async () => {
+  const sourceCode = Buffer.from(
+    'def calculate_total(items):\n    return sum(items)\n',
+    'utf8',
+  )
+
+  const preview = await extractCanvasAttachmentPreview(sourceCode, 'solution.py')
+
+  assert.match(preview, /def calculate_total/)
+  assert.match(preview, /return sum\(items\)/)
+})
+
+test('rejects unsupported legacy DOC preview while preserving download support', async () => {
+  await assert.rejects(
+    extractCanvasAttachmentPreview(Buffer.from('legacy document'), 'submission.doc'),
+    /not supported for text preview/i,
+  )
+})
+
+test('rejects empty attachment previews', async () => {
+  await assert.rejects(
+    extractCanvasAttachmentPreview(Buffer.alloc(0), 'submission.txt'),
+    /attachment is empty/i,
+  )
+})
+
+test('rejects attachment previews larger than 20 MiB', async () => {
+  await assert.rejects(
+    extractCanvasAttachmentPreview(Buffer.alloc(20 * MiB + 1), 'submission.txt'),
+    /20 MiB preview limit/i,
+  )
 })

@@ -136,6 +136,7 @@ export default defineEventHandler(async (event) => {
       rubric: rubricResult.data?.rubric || null,
       evidenceText: evidence.text,
       evidenceFiles: evidence.files,
+      visualEvidence: evidence.visualEvidence,
     })
 
     const { data: resultId, error: completeError } = await service.rpc('complete_canvas_ai_grading_job', {
@@ -156,6 +157,8 @@ export default defineEventHandler(async (event) => {
           evidence_extraction: {
             extracted_file_count: evidence.extractedFileCount,
             unreadable_file_count: evidence.unreadableFileCount,
+            visual_evidence_count: evidence.visualEvidenceCount || 0,
+            visual_evidence_bytes: evidence.visualEvidenceBytes || 0,
             files: evidence.files.map(({ filename, content_type, status, message }) => ({
               filename, content_type, status, message,
             })),
