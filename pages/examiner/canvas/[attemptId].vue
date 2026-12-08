@@ -51,6 +51,88 @@ const criteriaTotalMaximum = computed(() => {
   return Number(total.toFixed(4))
 })
 
+// Preserve the original AI criterion totals independently from Examiner edits.
+// The AI percentage uses these original totals; the Examiner percentage uses the edited criteria totals.
+const aiCriteriaTotalScore = computed(() => {
+  const criteria = assessment.value?.latestResult?.criterion_feedback
+  if (!Array.isArray(criteria) || !criteria.length) return null
+
+  let total = 0
+  for (const item of criteria) {
+    const score = Number(item?.score)
+    const maximum = Number(item?.max_score)
+
+    if (
+      item?.score === null ||
+      item?.score === undefined ||
+      !Number.isFinite(score) ||
+      !Number.isFinite(maximum) ||
+      maximum <= 0 ||
+      score < 0 ||
+      score > maximum
+    ) return null
+
+    total += score
+  }
+
+  return Number(total.toFixed(4))
+})
+
+const aiCriteriaTotalMaximum = computed(() => {
+  const criteria = assessment.value?.latestResult?.criterion_feedback
+  if (!Array.isArray(criteria) || !criteria.length) return null
+
+  let total = 0
+  for (const item of criteria) {
+    const maximum = Number(item?.max_score)
+    if (!Number.isFinite(maximum) || maximum <= 0) return null
+    total += maximum
+  }
+
+  return Number(total.toFixed(4))
+})
+
+function percentageScore(score: number | null, maximum: number | null) {
+  if (
+    score === null ||
+    maximum === null ||
+    !Number.isFinite(score) ||
+    !Number.isFinite(maximum) ||
+    maximum <= 0
+  ) return null
+
+  return Number(((score / maximum) * 100).toFixed(2))
+}
+
+const aiPercentageScore = computed(() =>
+  percentageScore(aiCriteriaTotalScore.value, aiCriteriaTotalMaximum.value),
+)
+
+const examinerPercentageScore = computed(() =>
+  percentageScore(criteriaTotalScore.value, criteriaTotalMaximum.value),
+)
+
+const approvedCriteriaMaximum = computed(() => {
+  const criteria = assessment.value?.latestApprovedReview?.examiner_criteria
+  if (!Array.isArray(criteria) || !criteria.length) return null
+
+  let total = 0
+  for (const item of criteria) {
+    const maximum = Number(item?.max_score)
+    if (!Number.isFinite(maximum) || maximum <= 0) return null
+    total += maximum
+  }
+
+  return Number(total.toFixed(4))
+})
+
+const approvedPercentageScore = computed(() => {
+  const rawScore = assessment.value?.latestApprovedReview?.approved_score
+  if (rawScore === null || rawScore === undefined || rawScore === '') return null
+
+  return percentageScore(Number(rawScore), approvedCriteriaMaximum.value)
+})
+
 function initializeExaminerCriteria(data: any) {
   const raw = data?.latestResult?.raw_response || {}
   const feedback = Array.isArray(data?.latestResult?.criterion_feedback)
@@ -474,12 +556,51 @@ onMounted(loadAssessment)
                 </p>
               </div>
             </div>
-            <div class="flex flex-wrap gap-4">
-              <div>
-                <p class="text-xs text-muted">Suggested score</p>
-                <p class="text-2xl font-semibold">{{ assessment.latestResult.suggested_score ?? '—' }}<span v-if="assessment.assignment?.points_possible" class="text-sm text-muted"> / {{ assessment.assignment.points_possible }}</span></p>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="rounded-lg border border-default p-3 space-y-1">
+                <p class="text-xs text-muted">AI suggested score · Original assessment</p>
+                <p class="text-2xl font-semibold tabular-nums">
+                  {{ aiCriteriaTotalScore ?? '—' }}
+                  <span class="text-sm text-muted"> / {{ aiCriteriaTotalMaximum ?? '—' }}</span>
+                </p>
+                <p class="text-lg font-semibold text-highlighted tabular-nums">
+                  {{ aiPercentageScore === null ? '—' : `${aiPercentageScore} / 100` }}
+                  <span class="text-sm text-muted">({{ aiPercentageScore === null ? '—' : `${aiPercentageScore}%` }})</span>
+                </p>
+                <UBadge color="info" variant="subtle">Advisory only</UBadge>
               </div>
-              <div>
+
+              <div v-if="criteriaEditor.length" class="rounded-lg border border-default p-3 space-y-1">
+                <p class="text-xs text-muted">Examiner revised score</p>
+                <p class="text-2xl font-semibold tabular-nums">
+                  {{ criteriaTotalScore ?? '—' }}
+                  <span class="text-sm text-muted"> / {{ criteriaTotalMaximum ?? '—' }}</span>
+                </p>
+                <p class="text-lg font-semibold text-highlighted tabular-nums">
+                  {{ examinerPercentageScore === null ? '—' : `${examinerPercentageScore} / 100` }}
+                  <span class="text-sm text-muted">({{ examinerPercentageScore === null ? '—' : `${examinerPercentageScore}%` }})</span>
+                </p>
+                <UBadge
+                  :color="assessment.latestReview?.status === 'approved'
+                    && String(assessment.latestReview?.grading_result_id ?? '') === String(assessment.latestResult?.id ?? '')
+                    ? 'success'
+                    : assessment.latestReview?.status === 'draft'
+                      && String(assessment.latestReview?.grading_result_id ?? '') === String(assessment.latestResult?.id ?? '')
+                        ? 'warning'
+                        : 'neutral'"
+                  variant="subtle"
+                >
+                  {{ assessment.latestReview?.status === 'approved'
+                    && String(assessment.latestReview?.grading_result_id ?? '') === String(assessment.latestResult?.id ?? '')
+                    ? 'Approved'
+                    : assessment.latestReview?.status === 'draft'
+                      && String(assessment.latestReview?.grading_result_id ?? '') === String(assessment.latestResult?.id ?? '')
+                        ? 'Saved draft'
+                        : 'Not yet saved' }}
+                </UBadge>
+              </div>
+
+              <div class="rounded-lg border border-default p-3">
                 <p class="text-xs text-muted">Model</p>
                 <p class="text-sm font-medium">{{ assessment.latestResult.provider }} · {{ assessment.latestResult.model }}</p>
               </div>
@@ -528,8 +649,21 @@ onMounted(loadAssessment)
                 <UBadge color="success" variant="subtle">Approved</UBadge>
               </div>
 
-              <p class="text-lg font-semibold">
-                {{ assessment.latestApprovedReview.approved_score ?? assessment.latestApprovedReview.approved_grade }}
+              <div v-if="assessment.latestApprovedReview.approved_score !== null
+                && assessment.latestApprovedReview.approved_score !== undefined" class="space-y-1">
+                <p class="text-2xl font-semibold tabular-nums">
+                  {{ assessment.latestApprovedReview.approved_score }}
+                  <span class="text-sm text-muted"> / {{ approvedCriteriaMaximum ?? '—' }} points</span>
+                </p>
+                <p class="text-lg font-semibold text-highlighted tabular-nums">
+                  {{ approvedPercentageScore === null ? '—' : `${approvedPercentageScore} / 100` }}
+                  <span class="text-sm text-muted">
+                    ({{ approvedPercentageScore === null ? '—' : `${approvedPercentageScore}%` }})
+                  </span>
+                </p>
+              </div>
+              <p v-else class="text-lg font-semibold">
+                {{ assessment.latestApprovedReview.approved_grade ?? '—' }}
               </p>
 
               <p v-if="assessment.latestApprovedReview.examiner_feedback" class="text-sm text-muted whitespace-pre-wrap">
