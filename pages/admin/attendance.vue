@@ -15,6 +15,9 @@ const programFilter = ref('all')
 const sortKey = ref('total_attended')
 const sortDir = ref<'asc' | 'desc'>('desc')
 
+const pageSize = 15
+const currentPage = ref(1)
+
 async function fetchAttendance() {
   loading.value = true
   try {
@@ -91,6 +94,35 @@ const filtered = computed(() => {
       : Number(av) - Number(bv)
     return sortDir.value === 'asc' ? result : -result
   })
+})
+
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil(filtered.value.length / pageSize)),
+)
+
+const paginated = computed(() => {
+  const start = (currentPage.value - 1) * pageSize
+  return filtered.value.slice(start, start + pageSize)
+})
+
+const showingFrom = computed(() =>
+  filtered.value.length === 0
+    ? 0
+    : (currentPage.value - 1) * pageSize + 1,
+)
+
+const showingTo = computed(() =>
+  Math.min(currentPage.value * pageSize, filtered.value.length),
+)
+
+watch([search, programFilter, sortKey, sortDir], () => {
+  currentPage.value = 1
+})
+
+watch(totalPages, (pages) => {
+  if (currentPage.value > pages) {
+    currentPage.value = pages
+  }
 })
 
 const summary = computed(() => ({
@@ -197,7 +229,7 @@ const programItems = [
             </tr>
           </thead>
           <tbody class="divide-y divide-default">
-            <tr v-for="s in filtered" :key="s.id">
+            <tr v-for="s in paginated" :key="s.id">
               <td class="px-3 py-2.5">
                 <p class="font-medium text-highlighted">{{ s.name }}</p>
                 <p class="text-xs text-muted">{{ s.email }}</p>
@@ -245,6 +277,39 @@ const programItems = [
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div
+        v-if="filtered.length > 0 && !loading"
+        class="flex flex-col sm:flex-row items-center justify-between gap-3 mt-4"
+      >
+        <p class="text-sm text-muted">
+          Showing {{ showingFrom }}–{{ showingTo }} of {{ filtered.length }} students
+        </p>
+
+        <div class="flex items-center gap-3">
+          <span class="text-sm text-muted">
+            Page {{ currentPage }} of {{ totalPages }}
+          </span>
+          <UButton
+            size="sm"
+            color="neutral"
+            variant="outline"
+            :disabled="currentPage <= 1"
+            @click="currentPage--"
+          >
+            Previous
+          </UButton>
+          <UButton
+            size="sm"
+            color="neutral"
+            variant="outline"
+            :disabled="currentPage >= totalPages"
+            @click="currentPage++"
+          >
+            Next
+          </UButton>
+        </div>
       </div>
     </template>
   </UDashboardPanel>
