@@ -12,6 +12,10 @@ const verifiedCanvasEmail = ref('')
 const accessAllowed = ref(false)
 const previewMode = ref(false)
 const studentView = ref(false)
+const adminTestMode = ref(false)
+const adminTestStudentEmail = ref('')
+const adminTestError = ref('')
+const endingAdminTest = ref(false)
 const pageError = ref('')
 const connectionError = ref('')
 const connectionSuccess = ref('')
@@ -24,6 +28,14 @@ const reflectingAttemptId = ref('')
 const reflectionErrorAttemptId = ref('')
 const reflectionError = ref('')
 const reflectionFeedbackByAttempt = ref<Record<string, any>>({})
+
+const previewingAttachmentKey = ref('')
+const attachmentPreviewLoading = ref(false)
+const attachmentPreviewError = ref('')
+const attachmentPreviewText = ref('')
+const attachmentPreviewUrl = ref('')
+const attachmentPreviewKind = ref('')
+const attachmentPreviewRequestId = ref(0)
 
 const courseId = computed(() => canvasCourseId.value.trim())
 const canConnect = computed(() =>
@@ -56,6 +68,93 @@ function formatFileSize(size: number | null) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`
 }
 
+function closeAttachmentPreview() {
+  // Invalidate any request still in flight before clearing its preview.
+  attachmentPreviewRequestId.value += 1
+
+  if (attachmentPreviewUrl.value.startsWith('blob:')) {
+    URL.revokeObjectURL(attachmentPreviewUrl.value)
+  }
+
+  previewingAttachmentKey.value = ''
+  attachmentPreviewUrl.value = ''
+  attachmentPreviewText.value = ''
+  attachmentPreviewKind.value = ''
+  attachmentPreviewError.value = ''
+  attachmentPreviewLoading.value = false
+}
+
+async function previewCanvasAttachment(attemptId: string, index: number, key: string) {
+  closeAttachmentPreview()
+  const requestId = ++attachmentPreviewRequestId.value
+  previewingAttachmentKey.value = key
+  attachmentPreviewLoading.value = true
+  attachmentPreviewError.value = ''
+
+  try {
+    const response = await fetch(
+      `/api/canvas-feedback/attachments/${encodeURIComponent(attemptId)}/${index}`,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      },
+    )
+
+    if (requestId !== attachmentPreviewRequestId.value) return
+
+    if (!response.ok) {
+      let message = `Unable to retrieve the attachment (HTTP ${response.status}).`
+
+      try {
+        const errorBody = await response.json()
+        message = errorBody?.statusMessage || errorBody?.message || message
+      } catch {
+        // Keep the HTTP fallback when the response is not JSON.
+      }
+
+      throw new Error(message)
+    }
+
+    const blob = await response.blob()
+    if (requestId !== attachmentPreviewRequestId.value) return
+    if (!blob.size) throw new Error('The attachment is empty.')
+
+    const contentType = String(
+      response.headers.get('content-type') || blob.type || '',
+    ).toLowerCase()
+
+    if (contentType.includes('application/pdf')) {
+      attachmentPreviewUrl.value = URL.createObjectURL(
+        new Blob([blob], { type: 'application/pdf' }),
+      )
+      attachmentPreviewKind.value = 'pdf'
+      return
+    }
+
+    if (contentType.startsWith('text/')) {
+      attachmentPreviewText.value = (await blob.text()).trim()
+      attachmentPreviewKind.value = 'text'
+
+      if (!attachmentPreviewText.value) {
+        throw new Error('No readable text was found in this attachment.')
+      }
+      return
+    }
+
+    throw new Error('The server returned an unsupported attachment preview type.')
+  } catch (error: any) {
+    if (requestId === attachmentPreviewRequestId.value) {
+      attachmentPreviewError.value =
+        error?.message || 'Unable to preview this attachment.'
+    }
+  } finally {
+    if (requestId === attachmentPreviewRequestId.value) {
+      attachmentPreviewLoading.value = false
+    }
+  }
+}
+
 async function loadHistory() {
   if (!/^\d+$/.test(courseId.value)) {
     historyError.value = 'Enter a valid numeric Canvas Course ID.'
@@ -68,7 +167,9 @@ async function loadHistory() {
 
   try {
     const result = await $fetch<any>(
-      '/api/students/canvas-feedback/history',
+      adminTestMode.value
+        ? '/api/admin/canvas-feedback-test/history'
+        : '/api/students/canvas-feedback/history',
       { query: { courseId: courseId.value } },
     )
 
@@ -129,6 +230,32 @@ async function connectCanvas() {
   }
 }
 
+async function exitAdminTestMode() {
+  if (endingAdminTest.value) return
+
+  endingAdminTest.value = true
+  adminTestError.value = ''
+
+  try {
+    await $fetch('/api/admin/canvas-feedback-test/end', {
+      method: 'POST',
+    })
+
+    closeAttachmentPreview()
+    adminTestMode.value = false
+    assignments.value = []
+    historyLoaded.value = false
+    await navigateTo('/admin/canvas-feedback-test')
+  } catch (error: any) {
+    adminTestError.value =
+      error?.data?.statusMessage ||
+      error?.message ||
+      'Unable to end the administrator test session. Please try again.'
+  } finally {
+    endingAdminTest.value = false
+  }
+}
+
 async function generateReflection(attempt: any) {
   if (!attempt?.id || reflectingAttemptId.value) return
 
@@ -138,7 +265,9 @@ async function generateReflection(attempt: any) {
 
   try {
     const result = await $fetch<any>(
-      `/api/students/canvas-feedback/${encodeURIComponent(attempt.id)}`,
+      adminTestMode.value
+        ? `/api/admin/canvas-feedback-test/${encodeURIComponent(attempt.id)}`
+        : `/api/students/canvas-feedback/${encodeURIComponent(attempt.id)}`,
       { method: 'POST' },
     )
 
@@ -161,11 +290,36 @@ async function generateReflection(attempt: any) {
   }
 }
 
+onBeforeUnmount(() => {
+  closeAttachmentPreview()
+})
+
 onMounted(async () => {
   loading.value = true
   pageError.value = ''
 
   try {
+    // Check the separate administrator test session first. Ordinary
+    // students cannot access this admin-only endpoint and continue below.
+    try {
+      const testStatus = await $fetch<any>(
+        '/api/admin/canvas-feedback-test/status',
+      )
+
+      if (testStatus?.active === true && testStatus?.data) {
+        adminTestMode.value = true
+        adminTestStudentEmail.value = testStatus.data.studentEmail || ''
+        canvasCourseId.value = String(testStatus.data.canvasCourseId || '')
+        canvasConnected.value = true
+        accessAllowed.value = true
+
+        await loadHistory()
+        return
+      }
+    } catch {
+      // No active administrator test session; continue normal access checks.
+    }
+
     // This endpoint checks only the selected student's activation status.
     // A validated Admin Student View session receives preview metadata only.
     const access = await $fetch<{
@@ -237,6 +391,42 @@ onMounted(async () => {
           </p>
         </div>
 
+        <div
+          v-if="adminTestMode"
+          class="rounded-lg border border-warning/40 bg-warning/5 p-4 space-y-3"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="min-w-0">
+              <p class="font-semibold text-highlighted">
+                Administrator Test Mode
+              </p>
+              <p class="mt-1 text-sm text-muted">
+                Testing as {{ adminTestStudentEmail }} · Canvas Course {{ courseId }}
+              </p>
+            </div>
+            <UButton
+              color="warning"
+              variant="soft"
+              icon="i-lucide-log-out"
+              :loading="endingAdminTest"
+              @click="exitAdminTestMode"
+            >
+              Exit test mode
+            </UButton>
+          </div>
+          <p class="text-sm text-muted">
+            This is a temporary administrator test session. It does not create
+            a student identity link or change a grade, and it uses a separate
+            reflection cooldown.
+          </p>
+          <UAlert
+            v-if="adminTestError"
+            color="error"
+            variant="subtle"
+            :description="adminTestError"
+          />
+        </div>
+
         <UCard v-if="loading">
           <div class="flex items-center gap-3 text-sm text-muted">
             <UIcon name="i-lucide-loader-circle" class="size-5 animate-spin" />
@@ -300,7 +490,7 @@ onMounted(async () => {
             icon="i-lucide-message-square-text"
           />
 
-          <UCard>
+          <UCard v-if="!adminTestMode">
             <template #header>
               <div>
                 <h2 class="font-semibold text-highlighted">
@@ -556,15 +746,30 @@ onMounted(async () => {
                         </p>
                       </div>
 
-                      <a
+                      <div
                         v-if="file.url && safeHttpUrl(file.url)"
-                        :href="safeHttpUrl(file.url) || undefined"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="shrink-0 text-sm text-primary underline"
+                        class="flex flex-wrap items-center gap-3"
                       >
-                        Open attachment
-                      </a>
+                        <UButton
+                          size="xs"
+                          color="primary"
+                          variant="soft"
+                          icon="i-lucide-eye"
+                          :loading="attachmentPreviewLoading && previewingAttachmentKey === `${attempt.id}-${index}`"
+                          @click="previewCanvasAttachment(attempt.id, index, `${attempt.id}-${index}`)"
+                        >
+                          Preview
+                        </UButton>
+                        <a
+                          :href="safeHttpUrl(file.url) || undefined"
+                          :download="file.displayName || file.filename"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="text-sm text-primary underline"
+                        >
+                          Download
+                        </a>
+                      </div>
                       <span v-else class="text-xs text-muted">
                         {{
                           file.downloadStatus === 'temporarily_unavailable'
@@ -572,6 +777,53 @@ onMounted(async () => {
                             : 'File archive unavailable'
                         }}
                       </span>
+
+                      <div
+                        v-if="previewingAttachmentKey === `${attempt.id}-${index}`"
+                        class="w-full basis-full space-y-2 rounded-md border border-default p-3"
+                      >
+                        <div class="flex items-center justify-between gap-2">
+                          <p class="text-sm font-semibold text-highlighted">
+                            Read-only attachment preview
+                          </p>
+                          <UButton
+                            size="xs"
+                            color="neutral"
+                            variant="ghost"
+                            icon="i-lucide-x"
+                            @click="closeAttachmentPreview"
+                          >
+                            Close
+                          </UButton>
+                        </div>
+
+                        <div
+                          v-if="attachmentPreviewLoading"
+                          class="flex items-center gap-2 text-sm text-muted"
+                        >
+                          <UIcon name="i-lucide-loader-circle" class="size-4 animate-spin" />
+                          Preparing preview…
+                        </div>
+
+                        <UAlert
+                          v-else-if="attachmentPreviewError"
+                          color="warning"
+                          variant="subtle"
+                          :description="attachmentPreviewError"
+                        />
+
+                        <iframe
+                          v-else-if="attachmentPreviewKind === 'pdf' && attachmentPreviewUrl"
+                          :src="attachmentPreviewUrl"
+                          title="Read-only PDF attachment preview"
+                          class="h-[650px] w-full rounded-md border border-default"
+                        />
+
+                        <pre
+                          v-else-if="attachmentPreviewKind === 'text'"
+                          class="max-h-[650px] overflow-auto whitespace-pre-wrap break-words rounded-md bg-elevated/50 p-3 text-sm"
+                        >{{ attachmentPreviewText }}</pre>
+                      </div>
                     </div>
                   </div>
 
