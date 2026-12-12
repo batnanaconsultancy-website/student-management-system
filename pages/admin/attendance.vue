@@ -142,7 +142,7 @@ const programItems = [
 </script>
 
 <template>
-  <UDashboardPanel id="attendance">
+  <UDashboardPanel id="attendance" :ui="{ body: 'flex-none overflow-visible' }">
     <template #header>
       <UDashboardNavbar title="Attendance">
         <template #leading>
