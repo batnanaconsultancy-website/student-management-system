@@ -370,24 +370,31 @@
                   Low-stakes evidence
                 </div>
                    <StudentDashboardStatCard
-                  :value="studentData.workshops_attended ?? 0"
+                  :value="studentData.cohort_attendance?.workshops?.count ?? 0"
                   :percentage="`${studentData.cohort_attendance?.workshops?.percent ?? 0}%`"
                   label="Workshops Attended"
                   icon="i-pajamas:live-preview"
                   styles="2xl:min-h-[100px] lg:min-h-[80px]"
                 />
                    <StudentDashboardStatCard
-                  :value="studentData.standup_attended ?? 0"
+                  :value="studentData.cohort_attendance?.standups?.count ?? 0"
                   :percentage="`${studentData.cohort_attendance?.standups?.percent ?? 0}%`"
                   label="Stand-ups Attended"
                   icon="i-pajamas:comment-lines"
                   styles="2xl:min-h-[100px] lg:min-h-[80px]"
                 />
                    <StudentDashboardStatCard
-                  :value="studentData.mentoring_attended ?? 0"
+                  :value="studentData.cohort_attendance?.mentoring?.count ?? 0"
                   :percentage="`${studentData.cohort_attendance?.mentoring?.percent ?? 0}%`"
                   label="Mentoring Attended"
                   icon="i-pajamas:comment"
+                  styles="2xl:min-h-[100px] lg:min-h-[80px]"
+                />
+                <StudentDashboardStatCard
+                  :value="studentData.cohort_attendance?.squad_meetings?.count ?? 0"
+                  :percentage="`${studentData.cohort_attendance?.squad_meetings?.percent ?? 0}%`"
+                  label="Squad Meetings Attended"
+                  icon="i-pajamas:users"
                   styles="2xl:min-h-[100px] lg:min-h-[80px]"
                 />
               </UPageGrid>

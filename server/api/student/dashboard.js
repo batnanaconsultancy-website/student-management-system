@@ -1,6 +1,5 @@
 import { serverSupabaseClient } from '#supabase/server'
 import { isSeasonCompleted } from '~/server/utils/seasonCompletion'
-import { computeCohortAttendance } from '~/server/utils/cohortAttendance'
 import { resolveStudentViewContext } from '~/server/utils/studentView'
 
 export default defineEventHandler(async (event) => {
@@ -92,10 +91,109 @@ export default defineEventHandler(async (event) => {
     // Count completed seasons (using the same 75%-or-flagged rule as everywhere else)
     const completedSeasonsCount = seasonProgress.filter(sp => sp.is_completed).length
 
-    // Attendance, scored as a percentage relative to the top attendee in
-    // this student's own cohort (same calculation used on the admin
-    // student profile page, via the shared cohortAttendance util).
-    const cohortAttendance = await computeCohortAttendance(client, studentData)
+    // Use the same authoritative attendance ledger summary as Student
+    // Assessment. Live attendance audit records are deliberately excluded.
+    const { data: attendanceRows, error: attendanceError } =
+      await authenticatedClient.rpc('get_assessment_student_attendance_v2', {
+        p_student_id: studentData.id,
+      })
+
+    if (attendanceError) {
+      console.error('Student dashboard attendance query failed:', attendanceError)
+
+      const isNotFound = attendanceError.code === 'P0002'
+      const isForbidden = attendanceError.code === '42501'
+
+      throw createError({
+        statusCode: isNotFound ? 404 : isForbidden ? 403 : 500,
+        statusMessage: isNotFound
+          ? 'Student record not found'
+          : isForbidden
+            ? 'You are not authorised to view this attendance summary'
+            : 'Unable to load attendance summary',
+      })
+    }
+
+    const attendance = attendanceRows?.[0]
+
+    if (!attendance) {
+      throw createError({
+        statusCode: 404,
+        statusMessage: 'Student attendance summary not found',
+      })
+    }
+
+    const toNumber = value => Number(value ?? 0)
+    const toNullableNumber = value =>
+      value == null ? null : Number(value)
+    const usesLedger = Boolean(attendance.uses_ledger)
+
+    // Keep this mapping aligned with /api/student/assessment.
+    const cohortAttendance = {
+      uses_ledger: usesLedger,
+      cohort_size: toNumber(attendance.cohort_size),
+
+      workshops: {
+        count: toNumber(attendance.workshops),
+        max: toNumber(attendance.workshops_max),
+        percent: toNumber(attendance.workshops_percent),
+        points: usesLedger ? toNumber(attendance.workshops) * 3 : null,
+      },
+
+      mentoring: {
+        count: toNumber(attendance.mentoring),
+        max: toNumber(attendance.mentoring_max),
+        percent: toNumber(attendance.mentoring_percent),
+        points: usesLedger ? toNumber(attendance.mentoring) * 3 : null,
+      },
+
+      standups: {
+        count: toNumber(attendance.standups),
+        max: toNumber(attendance.standups_max),
+        percent: toNumber(attendance.standups_percent),
+        points: usesLedger ? toNumber(attendance.standups) : null,
+      },
+
+      squad_meetings: {
+        count: toNumber(attendance.squad_meetings),
+        max: toNumber(attendance.squad_meetings_max),
+        percent: toNumber(attendance.squad_meetings_percent),
+        points: usesLedger ? toNumber(attendance.squad_meetings) * 2 : null,
+      },
+
+      overall: {
+        count: toNumber(attendance.overall),
+        max: toNumber(attendance.overall_max),
+        percent: toNumber(attendance.overall_percent),
+      },
+
+      total_points: toNullableNumber(attendance.actual_points),
+      reporting_date: attendance.reporting_date || null,
+      calendar_coverage_status: attendance.calendar_coverage_status || null,
+
+      scheduled: {
+        workshops: {
+          attended: toNullableNumber(attendance.scheduled_workshops_attended),
+          total: toNullableNumber(attendance.scheduled_workshops_total),
+          percent: toNullableNumber(attendance.scheduled_workshops_percent),
+        },
+        mentoring: {
+          attended: toNullableNumber(attendance.scheduled_mentoring_attended),
+          total: toNullableNumber(attendance.scheduled_mentoring_total),
+          percent: toNullableNumber(attendance.scheduled_mentoring_percent),
+        },
+        standups: {
+          attended: toNullableNumber(attendance.scheduled_standups_attended),
+          total: toNullableNumber(attendance.scheduled_standups_total),
+          percent: toNullableNumber(attendance.scheduled_standups_percent),
+        },
+        squad_meetings: {
+          attended: toNullableNumber(attendance.scheduled_squad_meetings_attended),
+          total: toNullableNumber(attendance.scheduled_squad_meetings_total),
+          percent: toNullableNumber(attendance.scheduled_squad_meetings_percent),
+        },
+      },
+    }
 
     return {
       data: {
