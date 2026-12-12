@@ -17,7 +17,7 @@ export default defineEventHandler(async (event) => {
                 meeting_id,
                 created_at,
                 is_active,
-                programs (
+                programs!cohorts_program_id_fkey (
                     id,
                     name
                 )
