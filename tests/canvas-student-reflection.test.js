@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   requestCanvasStudentReflection,
   STUDENT_REFLECTION_SCHEMA,
@@ -105,6 +106,117 @@ test('does not generate feedback from attachment names without readable evidence
         filename: 'project.pdf',
         status: 'unreadable',
       }],
+      fetchImpl: async () => {
+        throw new Error('Network request must not be made')
+      },
+    }),
+    /no readable submission text/i,
+  )
+})
+
+
+test('sends scanned PDF evidence as a Responses API input_file', async () => {
+  let request
+  const pdfData = readFileSync(new URL('./fixtures/sample.pdf', import.meta.url)).toString('base64')
+
+  await requestCanvasStudentReflection({
+    apiKey: 'test-key',
+    model: 'test-model',
+    assignment: { name: 'Final Project' },
+    attempt: { body: '' },
+    visualEvidence: [{
+      filename: 'scan.pdf',
+      kind: 'pdf',
+      mimeType: 'application/pdf',
+      data: pdfData,
+    }],
+    fetchImpl: async (_url, options) => {
+      request = JSON.parse(options.body)
+      return mockResponse({
+        status: 'completed',
+        output: [{
+          type: 'message',
+          content: [{
+            type: 'output_text',
+            text: JSON.stringify(feedback),
+          }],
+        }],
+      })
+    },
+  })
+
+  const content = request.input[0].content
+  assert.equal(content[0].type, 'input_text')
+  const submittedInput = JSON.parse(content[0].text)
+  assert.deepEqual(submittedInput.submission.visual_evidence, [{
+    index: 1,
+    filename: 'scan.pdf',
+    kind: 'pdf',
+    mime_type: 'application/pdf',
+  }])
+  assert.equal(content[1].type, 'input_file')
+  assert.equal(content[1].filename, 'scan.pdf')
+  assert.equal(content[1].file_data, `data:application/pdf;base64,${pdfData}`)
+  assert.equal(content[0].text.includes(pdfData), false)
+})
+
+test('sends image evidence as a high-detail Responses API input_image', async () => {
+  let request
+  const imageData = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pXcAAAAASUVORK5CYII='
+
+  await requestCanvasStudentReflection({
+    apiKey: 'test-key',
+    model: 'test-model',
+    assignment: {},
+    attempt: { body: '' },
+    visualEvidence: [{
+      filename: 'page.png',
+      kind: 'image',
+      mimeType: 'image/png',
+      data: imageData,
+    }],
+    fetchImpl: async (_url, options) => {
+      request = JSON.parse(options.body)
+      return mockResponse({
+        status: 'completed',
+        output: [{
+          type: 'message',
+          content: [{
+            type: 'output_text',
+            text: JSON.stringify(feedback),
+          }],
+        }],
+      })
+    },
+  })
+
+  const imageInput = request.input[0].content[1]
+  assert.equal(imageInput.type, 'input_image')
+  assert.equal(imageInput.detail, 'high')
+  assert.equal(imageInput.image_url, `data:image/png;base64,${imageData}`)
+})
+
+test('ignores malformed or unsupported visual evidence when no readable text exists', async () => {
+  await assert.rejects(
+    () => requestCanvasStudentReflection({
+      apiKey: 'test-key',
+      model: 'test-model',
+      assignment: {},
+      attempt: { body: '' },
+      visualEvidence: [
+        {
+          filename: 'bad.pdf',
+          kind: 'pdf',
+          mimeType: 'application/pdf',
+          data: 'not-valid-base64!',
+        },
+        {
+          filename: 'unsupported.svg',
+          kind: 'image',
+          mimeType: 'image/svg+xml',
+          data: Buffer.from('<svg/>').toString('base64'),
+        },
+      ],
       fetchImpl: async () => {
         throw new Error('Network request must not be made')
       },
