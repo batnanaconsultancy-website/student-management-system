@@ -239,7 +239,7 @@ onMounted(async () => {
       </template>
     </UDashboardSidebar>
 
-    <div class="flex min-w-0 min-h-0 h-full flex-1 overflow-hidden">
+    <div class="flex min-w-0 min-h-0 h-full flex-1 overflow-x-hidden overflow-y-auto">
       <slot />
     </div>
   </UDashboardGroup>
