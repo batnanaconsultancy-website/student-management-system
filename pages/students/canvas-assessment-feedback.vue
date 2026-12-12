@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import {
+  hasUsableCanvasFeedbackEvidence,
+  isExpiredCanvasFeedbackAdminSession,
+} from '~/utils/canvasFeedbackAttempt'
+
 definePageMeta({
   layout: 'custom',
   middleware: ['auth', 'student-only'],
@@ -13,6 +18,7 @@ const accessAllowed = ref(false)
 const previewMode = ref(false)
 const studentView = ref(false)
 const adminTestMode = ref(false)
+const adminTestSessionExpired = ref(false)
 const adminTestStudentEmail = ref('')
 const adminTestError = ref('')
 const endingAdminTest = ref(false)
@@ -155,6 +161,15 @@ async function previewCanvasAttachment(attemptId: string, index: number, key: st
   }
 }
 
+function markAdminTestSessionExpired() {
+  adminTestSessionExpired.value = true
+  adminTestError.value =
+    'The 10-minute administrator test session has expired. Return to the test setup page and start a new session.'
+  assignments.value = []
+  historyLoaded.value = false
+  closeAttachmentPreview()
+}
+
 async function loadHistory() {
   if (!/^\d+$/.test(courseId.value)) {
     historyError.value = 'Enter a valid numeric Canvas Course ID.'
@@ -179,10 +194,15 @@ async function loadHistory() {
     historyLoaded.value = true
   } catch (error: any) {
     assignments.value = []
-    historyError.value =
-      error?.data?.statusMessage ||
-      error?.message ||
-      'Unable to load your Canvas submission history.'
+    if (adminTestMode.value && isExpiredCanvasFeedbackAdminSession(error)) {
+      markAdminTestSessionExpired()
+      historyError.value = ''
+    } else {
+      historyError.value =
+        error?.data?.statusMessage ||
+        error?.message ||
+        'Unable to load your Canvas submission history.'
+    }
   } finally {
     loadingHistory.value = false
   }
@@ -257,7 +277,12 @@ async function exitAdminTestMode() {
 }
 
 async function generateReflection(attempt: any) {
-  if (!attempt?.id || reflectingAttemptId.value) return
+  if (
+    !attempt?.id ||
+    reflectingAttemptId.value ||
+    adminTestSessionExpired.value ||
+    !hasUsableCanvasFeedbackEvidence(attempt)
+  ) return
 
   reflectingAttemptId.value = attempt.id
   reflectionErrorAttemptId.value = ''
@@ -280,11 +305,17 @@ async function generateReflection(attempt: any) {
       [attempt.id]: result.feedback,
     }
   } catch (error: any) {
-    reflectionErrorAttemptId.value = attempt.id
-    reflectionError.value =
-      error?.data?.statusMessage ||
-      error?.message ||
-      'Unable to generate reflective feedback. Please try again.'
+    if (adminTestMode.value && isExpiredCanvasFeedbackAdminSession(error)) {
+      markAdminTestSessionExpired()
+      reflectionErrorAttemptId.value = ''
+      reflectionError.value = ''
+    } else {
+      reflectionErrorAttemptId.value = attempt.id
+      reflectionError.value =
+        error?.data?.statusMessage ||
+        error?.message ||
+        'Unable to generate reflective feedback. Please try again.'
+    }
   } finally {
     reflectingAttemptId.value = ''
   }
@@ -398,13 +429,17 @@ onMounted(async () => {
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="min-w-0">
               <p class="font-semibold text-highlighted">
-                Administrator Test Mode
+                {{ adminTestSessionExpired ? 'Administrator Test Session Expired' : 'Administrator Test Mode' }}
               </p>
-              <p class="mt-1 text-sm text-muted">
+              <p v-if="!adminTestSessionExpired" class="mt-1 text-sm text-muted">
                 Testing as {{ adminTestStudentEmail }} · Canvas Course {{ courseId }}
+              </p>
+              <p v-else class="mt-1 text-sm text-muted">
+                The previous test session is no longer active. No further test requests will be sent.
               </p>
             </div>
             <UButton
+              v-if="!adminTestSessionExpired"
               color="warning"
               variant="soft"
               icon="i-lucide-log-out"
@@ -412,6 +447,15 @@ onMounted(async () => {
               @click="exitAdminTestMode"
             >
               Exit test mode
+            </UButton>
+            <UButton
+              v-else
+              color="primary"
+              variant="soft"
+              icon="i-lucide-arrow-left"
+              to="/admin/canvas-feedback-test"
+            >
+              Return to test setup
             </UButton>
           </div>
           <p class="text-sm text-muted">
@@ -840,7 +884,15 @@ onMounted(async () => {
                           Reflect on this attempt
                         </h5>
                         <p class="text-xs text-muted">
-                          Feedback is based on the readable text in this submission.
+                          {{ adminTestMode
+                            ? 'Feedback uses submitted text, links, and downloadable attachments, including supported PDFs and images.'
+                            : 'Feedback is based on the readable text in this submission.' }}
+                        </p>
+                        <p
+                          v-if="!hasUsableCanvasFeedbackEvidence(attempt)"
+                          class="text-xs text-muted"
+                        >
+                          No submission text, valid link, or downloadable attachment is available for this attempt.
                         </p>
                       </div>
 
@@ -850,7 +902,11 @@ onMounted(async () => {
                         variant="soft"
                         icon="i-lucide-sparkles"
                         :loading="reflectingAttemptId === attempt.id"
-                        :disabled="!!reflectingAttemptId"
+                        :disabled="
+                          !!reflectingAttemptId ||
+                          adminTestSessionExpired ||
+                          !hasUsableCanvasFeedbackEvidence(attempt)
+                        "
                         @click="generateReflection(attempt)"
                       >
                         {{
