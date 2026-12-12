@@ -310,6 +310,7 @@ export default defineEventHandler(async (event) => {
       attempt,
       evidenceText: evidence.text,
       evidenceFiles: evidence.files,
+      visualEvidence: evidence.visualEvidence,
     })
   } catch (error) {
     console.error('Admin test reflection AI request failed:', {
