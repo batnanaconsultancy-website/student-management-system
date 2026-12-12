@@ -10,18 +10,34 @@ export default defineNuxtRouteMiddleware(async () => {
     return;
   }
 
-  // Administrators may use this page only while the server confirms
-  // their own active, unexpired Student View session.
   if (role.value === "admin") {
-    try {
-      const requestFetch = useRequestFetch();
-      const status = await requestFetch("/api/admin/student-view/status");
+    const requestFetch = useRequestFetch();
 
-      if (status?.active === true) {
+    // A separately validated Canvas Feedback test session may access
+    // the student feedback page without starting Student View.
+    try {
+      const testStatus = await requestFetch(
+        "/api/admin/canvas-feedback-test/status",
+      );
+
+      if (testStatus?.active === true) {
         return;
       }
     } catch {
-      // Fail closed if the session cannot be verified.
+      // Continue to the normal Student View check.
+    }
+
+    // Preserve the existing administrator Student View behaviour.
+    try {
+      const studentViewStatus = await requestFetch(
+        "/api/admin/student-view/status",
+      );
+
+      if (studentViewStatus?.active === true) {
+        return;
+      }
+    } catch {
+      // Fail closed when neither session can be validated.
     }
 
     return navigateTo("/admin/dashboard");
