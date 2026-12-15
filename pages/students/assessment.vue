@@ -101,6 +101,23 @@ interface AssessmentResponse {
       progress_percentage: number
       is_completed: boolean
     }>
+    final_project_canvas_progress: {
+      status: string
+      linked: boolean
+      configured: boolean
+      required: number
+      submitted: number
+      percentage: number | null
+      milestones: Array<{
+        course_id: number
+        assignment_id: number
+        submitted: boolean
+        submitted_at: string | null
+      }>
+      last_successful_sync_at: string | null
+      last_error: string | null
+      stale: boolean
+    }
     high_stakes: {
       final_project_assessment_available: boolean
       final_project: {
@@ -132,6 +149,13 @@ const mediumStakes = computed(() => assessment.value?.medium_stakes)
 
 function formatProgress(value: number) {
   return `${Math.max(0, Math.min(100, value || 0)).toFixed(0)}%`
+}
+
+function formatCanvasSyncDate(value: string | null) {
+  if (!value) return 'Not synced yet'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return 'Unknown'
+  return date.toLocaleString()
 }
 
 function formatAuditReason(reason: string | null) {
@@ -526,6 +550,128 @@ function formatEligibilityStatus(status: string) {
             <p v-else class="text-sm text-muted">
               No Season progress records are available yet.
             </p>
+          </UCard>
+        </section>
+
+        <section class="space-y-3">
+          <div>
+            <h2 class="text-lg font-semibold text-highlighted">Canvas milestone progress</h2>
+            <p class="text-sm text-muted">
+              Required Bachelor Canvas assignments submitted, shown separately from Qwasar
+              project progress and examiner assessment decisions.
+            </p>
+          </div>
+
+          <UCard>
+            <div class="space-y-4">
+              <template v-if="assessment.final_project_canvas_progress.status === 'unavailable' || assessment.final_project_canvas_progress.configured">
+                <div
+                  v-if="assessment.final_project_canvas_progress.status === 'manual_review'"
+                  class="space-y-1"
+                >
+                  <UBadge color="warning" variant="subtle">Administrator review required</UBadge>
+                  <p class="text-sm text-muted">
+                    Your Canvas identity needs to be checked by an administrator.
+                    Progress will appear after the identity is verified.
+                  </p>
+                </div>
+
+                <div
+                  v-else-if="assessment.final_project_canvas_progress.status === 'pending'"
+                  class="space-y-1"
+                >
+                  <UBadge color="neutral" variant="subtle">Canvas linking pending</UBadge>
+                  <p class="text-sm text-muted">
+                    Your Canvas account is awaiting automatic verification.
+                  </p>
+                </div>
+
+                <div
+                  v-else-if="assessment.final_project_canvas_progress.status === 'unavailable'"
+                  class="space-y-1"
+                >
+                  <UBadge color="warning" variant="subtle">Temporarily unavailable</UBadge>
+                  <p class="text-sm text-muted">
+                    Canvas progress could not be loaded. Please check again later.
+                  </p>
+                </div>
+
+                <template v-else-if="assessment.final_project_canvas_progress.linked">
+                  <div class="space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                      <span class="font-medium text-highlighted">Submitted milestones</span>
+                      <span class="text-sm text-muted">
+                        {{ assessment.final_project_canvas_progress.submitted }}
+                        / {{ assessment.final_project_canvas_progress.required }}
+                        ({{ formatProgress(assessment.final_project_canvas_progress.percentage ?? 0) }})
+                      </span>
+                    </div>
+                    <UProgress
+                      :model-value="assessment.final_project_canvas_progress.percentage ?? 0"
+                    />
+                  </div>
+
+                  <div class="divide-y divide-default">
+                    <div
+                      v-for="milestone in assessment.final_project_canvas_progress.milestones"
+                      :key="`${milestone.course_id}-${milestone.assignment_id}`"
+                      class="flex flex-wrap items-center justify-between gap-2 py-3"
+                    >
+                      <div class="space-y-1">
+                        <p class="text-sm font-medium text-highlighted">
+                          Assignment #{{ milestone.assignment_id }}
+                        </p>
+                        <p class="text-xs text-muted">
+                          Canvas course #{{ milestone.course_id }}
+                        </p>
+                        <p v-if="milestone.submitted_at" class="text-xs text-muted">
+                          Submitted {{ formatCanvasSyncDate(milestone.submitted_at) }}
+                        </p>
+                      </div>
+                      <UBadge
+                        :color="milestone.submitted ? 'success' : 'neutral'"
+                        variant="subtle"
+                      >
+                        {{ milestone.submitted ? 'Submitted' : 'Not submitted' }}
+                      </UBadge>
+                    </div>
+                  </div>
+                </template>
+
+                <div v-else class="space-y-1">
+                  <UBadge color="warning" variant="subtle">Canvas sync needs attention</UBadge>
+                  <p class="text-sm text-muted">
+                    Canvas progress is not currently available. An administrator may need
+                    to review the connection.
+                  </p>
+                </div>
+
+                <UAlert
+                  v-if="assessment.final_project_canvas_progress.stale"
+                  color="warning"
+                  variant="subtle"
+                  title="Canvas data may be out of date"
+                  description="The latest Canvas sync is overdue or needs attention. Displayed progress may not include recent submissions."
+                />
+
+                <p class="text-xs text-muted">
+                  Last successful sync:
+                  {{ formatCanvasSyncDate(assessment.final_project_canvas_progress.last_successful_sync_at) }}
+                </p>
+              </template>
+
+              <div v-else class="space-y-1">
+                <UBadge color="neutral" variant="subtle">Not configured</UBadge>
+                <p class="text-sm text-muted">
+                  Required Bachelor Canvas milestones have not yet been configured.
+                </p>
+              </div>
+
+              <p class="text-xs text-muted">
+                Submitted means Canvas records a submission. It does not mean the work
+                has passed or been approved. The examiner's assessment remains authoritative.
+              </p>
+            </div>
           </UCard>
         </section>
 

@@ -516,3 +516,61 @@ export async function listOutcomeRollups(courseId) {
     paths: [...pathsById.values()],
   };
 }
+
+/**
+ * Exact account-user email/login matches only. Canvas search is fuzzy, so
+ * callers must independently verify the live profile's primary_email.
+ * A full page is treated conservatively as potentially truncated.
+ */
+export async function findCanvasUsersByEmail(email) {
+  const cfg = getConfig()
+  assertConfigured(cfg)
+  const config = useRuntimeConfig()
+  const accountId = config.canvasAccountId || 'self'
+  const users = await getAllPages(cfg, `/accounts/${accountId}/users`, {
+    search_term: email,
+    per_page: 10,
+  })
+
+  const normalized = String(email || '').trim().toLowerCase()
+  const exactMatches = users.filter(user =>
+    [user?.email, user?.login_id].some(
+      value => typeof value === 'string' &&
+        value.trim().toLowerCase() === normalized,
+    ),
+  )
+
+  return {
+    users: exactMatches,
+    possiblyTruncated: users.length >= 10,
+  }
+}
+
+/**
+ * Fetch existing submissions for exactly one Canvas student and the
+ * configured milestone assignments in one course.
+ */
+export async function listStudentCourseSubmissions(
+  courseId,
+  canvasStudentId,
+  assignmentIds,
+) {
+  const cfg = getConfig()
+  assertConfigured(cfg)
+
+  const ids = [...new Set((assignmentIds || []).map(Number))]
+    .filter(id => Number.isSafeInteger(id) && id > 0)
+
+  if (!ids.length) return []
+
+  return getAllPages(
+    cfg,
+    `/courses/${courseId}/students/submissions`,
+    {
+      'student_ids[]': [Number(canvasStudentId)],
+      'assignment_ids[]': ids,
+      'include[]': ['user'],
+      per_page: 100,
+    },
+  )
+}

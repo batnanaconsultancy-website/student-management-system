@@ -1,7 +1,8 @@
 import { createError } from 'h3'
-import { serverSupabaseClient } from '#supabase/server'
+import { serverSupabaseClient, serverSupabaseServiceRole } from '#supabase/server'
 import { resolveStudentViewContext } from '~/server/utils/studentView'
 import { isSeasonCompleted } from '~/server/utils/seasonCompletion'
+import { getFinalProjectCanvasProgress } from '~/server/utils/finalProjectCanvasProgress'
 
 export default defineEventHandler(async (event) => {
   try {
@@ -351,6 +352,34 @@ export default defineEventHandler(async (event) => {
       }
     }
 
+    // Canvas progress is a separate, read-only evidence stream. Student View
+    // never starts a sync; this endpoint only reads the server-side cache.
+    let finalProjectCanvasProgress
+    try {
+      const serviceRole = await serverSupabaseServiceRole(event)
+      finalProjectCanvasProgress = await getFinalProjectCanvasProgress(
+        serviceRole,
+        studentId,
+      )
+    } catch (canvasError) {
+      console.error('Unable to read Final Project Canvas progress:', {
+        studentId,
+        message: canvasError?.message,
+      })
+      finalProjectCanvasProgress = {
+        status: 'unavailable',
+        linked: false,
+        configured: false,
+        required: 0,
+        submitted: 0,
+        percentage: null,
+        milestones: [],
+        last_successful_sync_at: null,
+        last_error: 'Canvas progress is temporarily unavailable.',
+        stale: true,
+      }
+    }
+
     return {
       data: {
         student: {
@@ -374,6 +403,7 @@ export default defineEventHandler(async (event) => {
           note: 'Qwasar project credit is not currently enabled because the approved SIS mapping registry contains no approved mappings.',
         },
         season_progress: seasonProgress,
+        final_project_canvas_progress: finalProjectCanvasProgress,
         high_stakes: {
           final_project_assessment_available: true,
           final_project: {

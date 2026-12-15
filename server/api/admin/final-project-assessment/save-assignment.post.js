@@ -2,6 +2,7 @@ import { serverSupabaseClient, serverSupabaseServiceRole, serverSupabaseUser } f
 import { createError, readBody } from 'h3'
 import { requireFinalProjectAdmin } from '~/server/utils/finalProjectAuth'
 import { getSeason4StatusForStudents } from '~/server/utils/finalProjectSeason4'
+import { syncFinalProjectCanvasStudent } from '~/server/utils/finalProjectCanvasProgress'
 
 // POST /api/admin/final-project-assessment/save-assignment
 //
@@ -112,5 +113,28 @@ export default defineEventHandler(async (event) => {
     savedAssignments.push(rpcData.assignment)
   }
 
-  return { data: { assignments: savedAssignments } }
+  // Canvas onboarding is deliberately post-save and nonfatal. A Canvas
+  // outage or identity-review case must never undo a successful SIS save.
+  const canvasOnboarding = []
+  if (assessmentActivated) {
+    for (const studentId of studentIds) {
+      try {
+        const result = await syncFinalProjectCanvasStudent(serviceRole, studentId)
+        canvasOnboarding.push({ student_id: studentId, status: result?.status || 'pending' })
+      } catch (error) {
+        console.error('Nonfatal Final Project Canvas onboarding error:', {
+          studentId,
+          message: error?.message,
+        })
+        canvasOnboarding.push({ student_id: studentId, status: 'sync_error' })
+      }
+    }
+  }
+
+  return {
+    data: {
+      assignments: savedAssignments,
+      canvas_onboarding: canvasOnboarding,
+    },
+  }
 })
