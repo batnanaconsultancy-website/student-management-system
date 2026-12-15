@@ -57,6 +57,7 @@ export default defineNuxtConfig({
     openaiApiKey: process.env.OPENAI_API_KEY,
     openaiModel: process.env.OPENAI_MODEL || "gpt-6.2-sol",
     canvasAiWorkerSecret: process.env.CANVAS_AI_WORKER_SECRET,
+    finalProjectCanvasSyncSecret: process.env.FINAL_PROJECT_CANVAS_SYNC_SECRET,
     googleClientSecret: process.env.GOOGLE_CLIENT_SECRET,
     gmailRefreshToken: process.env.GMAIL_REFRESH_TOKEN,
     googleRefreshToken: process.env.GOOGLE_REFRESH_TOKEN,
