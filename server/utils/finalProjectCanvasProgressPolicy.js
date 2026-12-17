@@ -24,7 +24,13 @@ export function calculateCanvasMilestoneProgress(milestones, submissions) {
       Number.isSafeInteger(courseId) && courseId > 0 &&
       Number.isSafeInteger(assignmentId) && assignmentId > 0
     ) {
-      unique.set(`${courseId}:${assignmentId}`, { courseId, assignmentId })
+      unique.set(`${courseId}:${assignmentId}`, {
+        courseId,
+        assignmentId,
+        assignmentName: typeof milestone.assignment_name === 'string'
+          ? milestone.assignment_name
+          : null,
+      })
     }
   }
 
@@ -52,6 +58,7 @@ export function calculateCanvasMilestoneProgress(milestones, submissions) {
     return {
       course_id: item.courseId,
       assignment_id: item.assignmentId,
+      assignment_name: item.assignmentName,
       submitted,
       submitted_at: submitted ? row.submitted_at : null,
     }

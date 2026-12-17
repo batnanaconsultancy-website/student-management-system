@@ -111,6 +111,7 @@ interface AssessmentResponse {
       milestones: Array<{
         course_id: number
         assignment_id: number
+        assignment_name: string | null
         submitted: boolean
         submitted_at: string | null
       }>
@@ -619,7 +620,7 @@ function formatEligibilityStatus(status: string) {
                     >
                       <div class="space-y-1">
                         <p class="text-sm font-medium text-highlighted">
-                          Assignment #{{ milestone.assignment_id }}
+                          {{ milestone.assignment_name || `Assignment #${milestone.assignment_id}` }}
                         </p>
                         <p class="text-xs text-muted">
                           Canvas course #{{ milestone.course_id }}
