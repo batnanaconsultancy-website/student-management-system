@@ -26,33 +26,37 @@ async function writeStatus(service, studentId, values) {
   if (error) throw error
 }
 
-async function getBachelorMilestones(service) {
-  const { data: courses, error: courseError } = await service
+async function getEnabledBachelorCourseIds(service) {
+  const { data: courses, error } = await service
     .from('canvas_assessment_courses')
     .select('canvas_course_id')
     .eq('scope', 'canvas_bachelor')
     .eq('is_enabled', true)
 
-  if (courseError) throw courseError
+  if (error) throw error
 
-  const courseIds = [...new Set((courses || [])
+  return [...new Set((courses || [])
     .map(row => Number(row.canvas_course_id))
     .filter(id => Number.isSafeInteger(id) && id > 0))]
+}
 
-  if (!courseIds.length) return []
+async function getBachelorMilestones(service, courseIds = null) {
+  const enabledCourseIds = courseIds || await getEnabledBachelorCourseIds(service)
+  if (!enabledCourseIds.length) return []
 
-  const { data: assignments, error: assignmentError } = await service
-    .from('canvas_assessment_assignments')
-    .select('canvas_course_id, canvas_assignment_id')
+  const { data, error } = await service
+    .from('final_project_canvas_milestones')
+    .select('canvas_course_id, canvas_assignment_id, assignment_name')
     .eq('scope', 'canvas_bachelor')
-    .eq('is_assessment', true)
-    .in('canvas_course_id', courseIds)
+    .eq('is_enabled', true)
+    .in('canvas_course_id', enabledCourseIds)
 
-  if (assignmentError) throw assignmentError
+  if (error) throw error
 
-  const enabled = new Set(courseIds)
-  return (assignments || []).filter(row =>
+  const enabled = new Set(enabledCourseIds)
+  return (data || []).filter(row =>
     enabled.has(Number(row.canvas_course_id)) &&
+    Number.isSafeInteger(Number(row.canvas_assignment_id)) &&
     Number(row.canvas_assignment_id) > 0,
   )
 }
@@ -74,12 +78,14 @@ async function resolveCanvasIdentity(service, student) {
     return markManualReview(service, studentId, 'SIS student email is missing.')
   }
 
-  const milestones = await getBachelorMilestones(service)
-  if (!milestones.length) {
+  const courseIds = await getEnabledBachelorCourseIds(service)
+  const milestones = await getBachelorMilestones(service, courseIds)
+
+  if (!courseIds.length) {
     await writeStatus(service, studentId, {
       status: 'unconfigured',
       last_attempt_at: now(),
-      last_error: 'No enabled Bachelor Canvas assessment milestones are configured.',
+      last_error: 'No enabled Bachelor Canvas assessment courses are configured.',
     })
     return { status: 'unconfigured' }
   }
@@ -121,8 +127,8 @@ async function resolveCanvasIdentity(service, student) {
     }
 
     const enrollments = await listUserEnrollments(canvasStudent.canvas_user_id)
-    const enrolled = milestones.some(milestone =>
-      hasActiveStudentEnrollment(enrollments, milestone.canvas_course_id),
+    const enrolled = courseIds.some(courseId =>
+      hasActiveStudentEnrollment(enrollments, courseId),
     )
 
     if (!enrolled) {
@@ -162,8 +168,8 @@ async function resolveCanvasIdentity(service, student) {
   }
 
   const enrollments = await listUserEnrollments(canvasUserId)
-  const enrolled = milestones.some(milestone =>
-    hasActiveStudentEnrollment(enrollments, milestone.canvas_course_id),
+  const enrolled = courseIds.some(courseId =>
+    hasActiveStudentEnrollment(enrollments, courseId),
   )
 
   if (!enrolled) {
@@ -371,7 +377,7 @@ export async function getFinalProjectCanvasProgress(service, studentId) {
   if (!milestoneResult.length) {
     return {
       status: 'unconfigured',
-      linked: false,
+      linked: Boolean(identityResult.data),
       configured: false,
       required: 0,
       submitted: 0,

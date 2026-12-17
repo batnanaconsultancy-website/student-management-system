@@ -8,9 +8,21 @@ import {
 
 test('deduplicates required milestones by course and assignment', () => {
   const result = calculateCanvasMilestoneProgress([
-    { canvas_course_id: 10, canvas_assignment_id: 100 },
-    { canvas_course_id: 10, canvas_assignment_id: 100 },
-    { canvas_course_id: 20, canvas_assignment_id: 200 },
+    {
+      canvas_course_id: 10,
+      canvas_assignment_id: 100,
+      assignment_name: 'Final Project Submission',
+    },
+    {
+      canvas_course_id: 10,
+      canvas_assignment_id: 100,
+      assignment_name: 'Duplicate should be deduplicated',
+    },
+    {
+      canvas_course_id: 20,
+      canvas_assignment_id: 200,
+      assignment_name: 'Project Proposal',
+    },
   ], [
     {
       canvas_course_id: 10,
@@ -24,6 +36,10 @@ test('deduplicates required milestones by course and assignment', () => {
   assert.equal(result.submitted, 1)
   assert.equal(result.percentage, 50)
   assert.equal(result.milestones.length, 2)
+  assert.deepEqual(
+    result.milestones.map(item => item.assignment_name),
+    ['Duplicate should be deduplicated', 'Project Proposal'],
+  )
 })
 
 test('counts submitted_at only, not grades or workflow state', () => {
