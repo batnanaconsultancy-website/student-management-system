@@ -64,7 +64,18 @@ jobs:
           test -f "$REPO/.env"
           test "$(stat -c '%a' "$REPO/.env")" = "600"
 
-          echo "Production environment file is present and protected."
+          SYNC_ENV="/etc/sis/final-project-canvas-sync.env"
+          test -f "$SYNC_ENV"
+          test "$(stat -c '%a' "$SYNC_ENV")" = "600"
+
+          set -a
+          . "$SYNC_ENV"
+          set +a
+
+          test -n "${FINAL_PROJECT_CANVAS_SYNC_SECRET:-}"
+          export NUXT_FINAL_PROJECT_CANVAS_SYNC_SECRET="$FINAL_PROJECT_CANVAS_SYNC_SECRET"
+
+          echo "Production environment and Canvas sync secret files are present and protected."
 
           echo
           echo "===== FETCHING LATEST MAIN ====="
@@ -164,7 +175,8 @@ jobs:
               autorestart: true,
               watch: false,
               env: {
-                NODE_ENV: "production"
+                NODE_ENV: "production",
+                NUXT_FINAL_PROJECT_CANVAS_SYNC_SECRET: process.env.NUXT_FINAL_PROJECT_CANVAS_SYNC_SECRET
               }
             }]
           };
