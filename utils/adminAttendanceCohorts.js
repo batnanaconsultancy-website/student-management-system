@@ -22,10 +22,6 @@ export function getAdminAttendanceCohortCategory(cohortId) {
   return null
 }
 
-export function isAdminAttendanceSummaryEligible(student) {
-  return getAdminAttendanceCohortCategory(student?.cohort_id) === null
-}
-
 export function filterAdminAttendanceDisplayRows(rows, options = {}) {
   const {
     hideGraduated = true,
@@ -40,4 +36,40 @@ export function filterAdminAttendanceDisplayRows(rows, options = {}) {
 
     return true
   })
+}
+
+
+export function getAdminAttendanceCohortOptions(rows) {
+  return [...new Set(
+    (rows || [])
+      .map(student => String(student?.cohort || '').trim())
+      .filter(Boolean),
+  )].sort((a, b) => {
+    const parseIntake = value => {
+      const match = value.match(/^([A-Za-z]+)\s+(\d{4})$/)
+      if (!match) return null
+
+      const month = new Date(`${match[1]} 1, 2000`).getMonth()
+      if (Number.isNaN(month)) return null
+
+      return { year: Number(match[2]), month }
+    }
+
+    const intakeA = parseIntake(a)
+    const intakeB = parseIntake(b)
+
+    if (intakeA && intakeB) {
+      return intakeA.year - intakeB.year || intakeA.month - intakeB.month
+    }
+
+    return a.localeCompare(b, undefined, {
+      numeric: true,
+      sensitivity: 'base',
+    })
+  })
+}
+
+export function filterAdminAttendanceByCohort(rows, cohort = 'all') {
+  if (!cohort || cohort === 'all') return rows || []
+  return (rows || []).filter(student => student?.cohort === cohort)
 }

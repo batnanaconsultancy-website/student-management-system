@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  filterAdminAttendanceByCohort,
   filterAdminAttendanceDisplayRows,
   getAdminAttendanceCohortCategory,
-  isAdminAttendanceSummaryEligible,
+  getAdminAttendanceCohortOptions,
 } from '../utils/adminAttendanceCohorts.js'
 
 const graduatedId = '9c3186f0-a1f0-48f2-928f-b563a9ce5398'
@@ -58,26 +59,71 @@ test('each visibility option can reveal its category independently', () => {
   )
 })
 
-test('summary eligibility always excludes both categories, independent of visibility', () => {
+test('summary rows follow the Graduated and FYP visibility checkboxes', () => {
   const rows = [
-    { cohort_id: graduatedId },
-    { cohort_id: fypId },
-    { cohort_id: activeId },
+    { id: 'graduated', cohort_id: graduatedId },
+    { id: 'fyp', cohort_id: fypId },
+    { id: 'active', cohort_id: activeId },
   ]
 
-  for (const options of [
-    {},
-    { hideGraduated: false },
-    { hideFinalYearProject: false },
-    { hideGraduated: false, hideFinalYearProject: false },
-  ]) {
-    filterAdminAttendanceDisplayRows(rows, options)
+  assert.deepEqual(
+    filterAdminAttendanceDisplayRows(rows).map(row => row.id),
+    ['active'],
+  )
 
-    assert.deepEqual(
-      rows.filter(isAdminAttendanceSummaryEligible).map(row => row.cohort_id),
-      [activeId],
-    )
-  }
+  assert.deepEqual(
+    filterAdminAttendanceDisplayRows(rows, {
+      hideGraduated: false,
+    }).map(row => row.id),
+    ['graduated', 'active'],
+  )
+
+  assert.deepEqual(
+    filterAdminAttendanceDisplayRows(rows, {
+      hideFinalYearProject: false,
+    }).map(row => row.id),
+    ['fyp', 'active'],
+  )
+
+  assert.deepEqual(
+    filterAdminAttendanceDisplayRows(rows, {
+      hideGraduated: false,
+      hideFinalYearProject: false,
+    }).map(row => row.id),
+    ['graduated', 'fyp', 'active'],
+  )
+})
+
+test('cohort filter matches the selected cohort across programs', () => {
+  const rows = [
+    { id: 'ai', program: 'AI/ML', cohort: 'Mar 2024' },
+    { id: 'data', program: 'Data Science', cohort: 'Mar 2024' },
+    { id: 'software', program: 'Software Engineering', cohort: 'Sep 2024' },
+  ]
+
+  assert.deepEqual(
+    filterAdminAttendanceByCohort(rows, 'Mar 2024').map(row => row.id),
+    ['ai', 'data'],
+  )
+
+  assert.deepEqual(filterAdminAttendanceByCohort(rows).map(row => row.id), [
+    'ai', 'data', 'software',
+  ])
+})
+
+test('cohort options are unique, non-empty, and naturally sorted', () => {
+  const rows = [
+    { cohort: 'Mar 2024' },
+    { cohort: 'Sep 2023' },
+    { cohort: 'Mar 2024' },
+    { cohort: '' },
+    { cohort: null },
+  ]
+
+  assert.deepEqual(
+    getAdminAttendanceCohortOptions(rows),
+    ['Sep 2023', 'Mar 2024'],
+  )
 })
 
 test('cohort names and unknown cohort IDs are not guessed or excluded', () => {
