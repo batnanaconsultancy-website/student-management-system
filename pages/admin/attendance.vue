@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { PROGRAM_OPTIONS } from '~/constants/options'
 import {
+  filterAdminAttendanceByCohort,
   filterAdminAttendanceDisplayRows,
-  isAdminAttendanceSummaryEligible,
+  getAdminAttendanceCohortOptions,
 } from '~/utils/adminAttendanceCohorts.js'
 
 definePageMeta({
@@ -16,6 +17,7 @@ const students = ref<any[]>([])
 const loading = ref(false)
 const search = ref('')
 const programFilter = ref('all')
+const cohortFilter = ref('all')
 const hideGraduated = ref(true)
 const hideFinalYearProject = ref(true)
 const sortKey = ref('total_attended')
@@ -74,14 +76,15 @@ function scheduledLabel(student: any, key: string) {
   return `${attended}/${total} (${percent}%)`
 }
 
-// Program and search filters are shared by the table and summary.
-// Cohort visibility controls affect the table only, never summary eligibility.
+// Program, cohort, and search filters are shared by the table and summary.
 const baseFiltered = computed(() => {
   let rows = [...students.value]
 
   if (programFilter.value !== 'all') {
     rows = rows.filter((s) => s.program === programFilter.value)
   }
+
+  rows = filterAdminAttendanceByCohort(rows, cohortFilter.value)
 
   if (search.value.trim()) {
     const q = search.value.trim().toLowerCase()
@@ -133,7 +136,7 @@ const showingTo = computed(() =>
 )
 
 watch(
-  [search, programFilter, sortKey, sortDir, hideGraduated, hideFinalYearProject],
+  [search, programFilter, cohortFilter, sortKey, sortDir, hideGraduated, hideFinalYearProject],
   () => {
     currentPage.value = 1
   },
@@ -146,7 +149,10 @@ watch(totalPages, (pages) => {
 })
 
 const summary = computed(() => {
-  const rows = baseFiltered.value.filter(isAdminAttendanceSummaryEligible)
+  const rows = filterAdminAttendanceDisplayRows(baseFiltered.value, {
+    hideGraduated: hideGraduated.value,
+    hideFinalYearProject: hideFinalYearProject.value,
+  })
 
   return {
     students: rows.length,
@@ -163,6 +169,14 @@ const programItems = [
   { label: 'All Programs', value: 'all' },
   ...PROGRAM_OPTIONS,
 ]
+
+const cohortItems = computed(() => [
+  { label: 'All Cohorts', value: 'all' },
+  ...getAdminAttendanceCohortOptions(students.value).map(cohort => ({
+    label: cohort,
+    value: cohort,
+  })),
+])
 </script>
 
 <template>
@@ -239,6 +253,12 @@ const programItems = [
         <USelect
           v-model="programFilter"
           :items="programItems"
+          value-key="value"
+          class="w-52"
+        />
+        <USelect
+          v-model="cohortFilter"
+          :items="cohortItems"
           value-key="value"
           class="w-52"
         />
