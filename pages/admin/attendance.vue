@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { PROGRAM_OPTIONS } from '~/constants/options'
+import {
+  filterAdminAttendanceDisplayRows,
+  isAdminAttendanceSummaryEligible,
+} from '~/utils/adminAttendanceCohorts.js'
 
 definePageMeta({
   layout: 'default',
@@ -12,6 +16,8 @@ const students = ref<any[]>([])
 const loading = ref(false)
 const search = ref('')
 const programFilter = ref('all')
+const hideGraduated = ref(true)
+const hideFinalYearProject = ref(true)
 const sortKey = ref('total_attended')
 const sortDir = ref<'asc' | 'desc'>('desc')
 
@@ -68,7 +74,9 @@ function scheduledLabel(student: any, key: string) {
   return `${attended}/${total} (${percent}%)`
 }
 
-const filtered = computed(() => {
+// Program and search filters are shared by the table and summary.
+// Cohort visibility controls affect the table only, never summary eligibility.
+const baseFiltered = computed(() => {
   let rows = [...students.value]
 
   if (programFilter.value !== 'all') {
@@ -82,6 +90,15 @@ const filtered = computed(() => {
         .some((value) => String(value || '').toLowerCase().includes(q))
     )
   }
+
+  return rows
+})
+
+const filtered = computed(() => {
+  const rows = filterAdminAttendanceDisplayRows(baseFiltered.value, {
+    hideGraduated: hideGraduated.value,
+    hideFinalYearProject: hideFinalYearProject.value,
+  })
 
   return rows.sort((a, b) => {
     const av = a[sortKey.value]
@@ -115,9 +132,12 @@ const showingTo = computed(() =>
   Math.min(currentPage.value * pageSize, filtered.value.length),
 )
 
-watch([search, programFilter, sortKey, sortDir], () => {
-  currentPage.value = 1
-})
+watch(
+  [search, programFilter, sortKey, sortDir, hideGraduated, hideFinalYearProject],
+  () => {
+    currentPage.value = 1
+  },
+)
 
 watch(totalPages, (pages) => {
   if (currentPage.value > pages) {
@@ -125,15 +145,19 @@ watch(totalPages, (pages) => {
   }
 })
 
-const summary = computed(() => ({
-  students: filtered.value.length,
-  workshops: filtered.value.reduce((n, s) => n + (s.workshops_attended || 0), 0),
-  standups: filtered.value.reduce((n, s) => n + (s.standup_attended || 0), 0),
-  mentoring: filtered.value.reduce((n, s) => n + (s.mentoring_attended || 0), 0),
-  squadMeetings: filtered.value.reduce((n, s) => n + (s.squad_meeting_attended || 0), 0),
-  points: filtered.value.reduce((n, s) => n + (s.uses_ledger ? (s.actual_points || 0) : 0), 0),
-  ledgerStudents: filtered.value.filter((s) => s.uses_ledger).length,
-}))
+const summary = computed(() => {
+  const rows = baseFiltered.value.filter(isAdminAttendanceSummaryEligible)
+
+  return {
+    students: rows.length,
+    workshops: rows.reduce((n, s) => n + (s.workshops_attended || 0), 0),
+    standups: rows.reduce((n, s) => n + (s.standup_attended || 0), 0),
+    mentoring: rows.reduce((n, s) => n + (s.mentoring_attended || 0), 0),
+    squadMeetings: rows.reduce((n, s) => n + (s.squad_meeting_attended || 0), 0),
+    points: rows.reduce((n, s) => n + (s.uses_ledger ? (s.actual_points || 0) : 0), 0),
+    ledgerStudents: rows.filter((s) => s.uses_ledger).length,
+  }
+})
 
 const programItems = [
   { label: 'All Programs', value: 'all' },
@@ -185,6 +209,25 @@ const programItems = [
         Scheduled rates show attended/planned sessions through the reporting date.
         Points are actual ledger-awarded points and apply only to ledger students.
       </p>
+
+      <div class="flex flex-wrap items-center gap-x-6 gap-y-3 mb-4">
+        <label class="inline-flex items-center gap-2 text-sm">
+          <input
+            v-model="hideGraduated"
+            type="checkbox"
+            class="rounded border-default text-primary focus:ring-primary"
+          >
+          <span>Hide Graduated</span>
+        </label>
+        <label class="inline-flex items-center gap-2 text-sm">
+          <input
+            v-model="hideFinalYearProject"
+            type="checkbox"
+            class="rounded border-default text-primary focus:ring-primary"
+          >
+          <span>Hide Final Year Project</span>
+        </label>
+      </div>
 
       <div class="flex flex-col sm:flex-row gap-3 mb-4">
         <UInput
