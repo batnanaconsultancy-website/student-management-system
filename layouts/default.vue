@@ -66,6 +66,11 @@ const mainLinks: NavigationMenuItem[] = [
         description: "Manage Canvas Masters and attendance.",
         to: "/admin/canvas-masters",
       },
+      {
+        label: "Assessment Setup",
+        description: "Configure assessment courses, assignments and Examiner access.",
+        to: "/admin/canvas-assessment-setup",
+      },
     ],
   },
   {
