@@ -17,6 +17,12 @@ const assessmentAssignmentSearch = ref('')
 const assessmentAssignmentFilter = ref<'all' | 'selected' | 'unselected'>('all')
 const assessmentExaminers = ref<any[]>([])
 const assessmentExaminerScopes = ref<any[]>([])
+const assessmentExaminerCourses = ref<any[]>([])
+const assessmentExaminerAssignments = ref<any[]>([])
+const facultySearchTerm = ref('')
+const facultySearchResults = ref<any[]>([])
+const facultySearchLoading = ref(false)
+const selectedFaculty = ref<any | null>(null)
 const assessmentConfigLoading = ref(false)
 const assessmentAssignmentsLoading = ref(false)
 const assessmentSaveBusy = ref<string | null>(null)
@@ -55,6 +61,41 @@ const assessmentScopeItems = [
   { label: 'Canvas Masters', value: 'canvas_masters' },
 ]
 
+const selectedExaminerId = computed(() => selectedFaculty.value?.examiner?.id || null)
+
+const selectedFacultyHasScope = computed(() =>
+  Boolean(selectedExaminerId.value && assessmentExaminerScopes.value.some((row: any) =>
+    row.examiner_id === selectedExaminerId.value && row.scope === assessmentScope.value
+  ))
+)
+
+const selectedFacultyHasCourse = computed(() =>
+  Boolean(selectedExaminerId.value && assessmentCourseId.value
+    && assessmentExaminerCourses.value.some((row: any) =>
+      row.examiner_id === selectedExaminerId.value
+      && row.scope === assessmentScope.value
+      && Number(row.canvas_course_id) === Number(assessmentCourseId.value)
+    ))
+)
+
+const selectedFacultyCanReceiveAllocations = computed(() =>
+  Boolean(
+    selectedExaminerId.value
+    && selectedFaculty.value?.examiner?.isActive
+    && !selectedFaculty.value?.examinerConflict
+    && selectedFacultyHasScope.value
+  )
+)
+
+function examinerHasAssignment(assignmentId: number) {
+  return Boolean(selectedExaminerId.value && assessmentExaminerAssignments.value.some((row: any) =>
+    row.examiner_id === selectedExaminerId.value
+    && row.scope === assessmentScope.value
+    && Number(row.canvas_course_id) === Number(assessmentCourseId.value)
+    && Number(row.canvas_assignment_id) === Number(assignmentId)
+  ))
+}
+
 function syncAssessmentCourseState() {
   const row = assessmentCourseRows.value.find((item: any) =>
     item.scope === assessmentScope.value && Number(item.canvas_course_id) === Number(assessmentCourseId.value)
@@ -81,6 +122,8 @@ async function fetchAssessmentConfig() {
     assessmentCourseRows.value = res?.data?.courses || []
     assessmentExaminers.value = res?.data?.examiners || []
     assessmentExaminerScopes.value = res?.data?.examinerScopes || []
+    assessmentExaminerCourses.value = res?.data?.examinerCourses || []
+    assessmentExaminerAssignments.value = res?.data?.examinerAssignments || []
     syncAssessmentCourseState()
   } catch (err: any) {
     showError('Could not load assessment configuration', err?.data?.statusMessage || err.message)
@@ -94,6 +137,8 @@ async function refreshAssessmentConfig() {
   assessmentCourseRows.value = res?.data?.courses || []
   assessmentExaminers.value = res?.data?.examiners || []
   assessmentExaminerScopes.value = res?.data?.examinerScopes || []
+  assessmentExaminerCourses.value = res?.data?.examinerCourses || []
+  assessmentExaminerAssignments.value = res?.data?.examinerAssignments || []
   syncAssessmentCourseState()
 }
 
@@ -157,22 +202,111 @@ async function saveAssessmentAssignment(assignment: any, selected: boolean) {
   }
 }
 
-function examinerHasScope(examinerId: string) {
-  return assessmentExaminerScopes.value.some((row: any) =>
-    row.examiner_id === examinerId && row.scope === assessmentScope.value
-  )
+async function searchFaculty() {
+  const query = facultySearchTerm.value.trim()
+  if (query.length < 2) {
+    showError('Faculty search needs more characters', 'Enter at least two characters.')
+    return
+  }
+
+  facultySearchLoading.value = true
+  try {
+    const res: any = await $fetch('/api/admin/canvas/assessment-examiner-faculty', {
+      query: { q: query },
+    })
+    facultySearchResults.value = res?.data || []
+  } catch (err: any) {
+    showError('Could not search Faculty', err?.data?.statusMessage || err.message)
+  } finally {
+    facultySearchLoading.value = false
+  }
 }
 
-async function saveExaminerScope(examinerId: string, assigned: boolean) {
-  assessmentSaveBusy.value = `examiner:${examinerId}`
+function selectFaculty(faculty: any) {
+  selectedFaculty.value = faculty
+}
+
+async function saveExaminerScope(assigned: boolean) {
+  if (!selectedFaculty.value) return
+
+  assessmentSaveBusy.value = 'examiner-scope'
   try {
-    await $fetch('/api/admin/canvas/assessment-examiner', {
+    const response: any = await $fetch('/api/admin/canvas/assessment-examiner', {
       method: 'POST',
-      body: { examinerId, scope: assessmentScope.value, assigned },
+      body: {
+        facultyId: selectedFaculty.value.id,
+        scope: assessmentScope.value,
+        assigned,
+      },
+    })
+    const result = response?.data || response
+
+    if (assigned && result?.examinerId) {
+      selectedFaculty.value = {
+        ...selectedFaculty.value,
+        examiner: { id: result.examinerId, isActive: true },
+        examinerConflict: false,
+      }
+    }
+
+    await refreshAssessmentConfig()
+    showSuccess('Examiner scope updated', assigned
+      ? 'Faculty member now has this Canvas assessment scope.'
+      : 'Canvas scope access and its individual allocations have been removed.')
+  } catch (err: any) {
+    showError('Could not update Examiner scope', err?.data?.statusMessage || err.message)
+  } finally {
+    assessmentSaveBusy.value = null
+  }
+}
+
+async function saveExaminerCourse(assigned: boolean) {
+  if (!selectedFacultyCanReceiveAllocations.value || !assessmentCourseId.value) return
+
+  assessmentSaveBusy.value = 'examiner-course'
+  try {
+    await $fetch('/api/admin/canvas/assessment-examiner-course', {
+      method: 'POST',
+      body: {
+        examinerId: selectedExaminerId.value,
+        scope: assessmentScope.value,
+        canvasCourseId: assessmentCourseId.value,
+        assigned,
+      },
     })
     await refreshAssessmentConfig()
+    showSuccess('Examiner course allocation updated', assigned
+      ? 'This Examiner can now access the allocated course assessments.'
+      : 'The course allocation and its individual assignment allocations have been removed.')
   } catch (err: any) {
-    showError('Could not update Examiner access', err?.data?.statusMessage || err.message)
+    showError('Could not update Examiner course allocation', err?.data?.statusMessage || err.message)
+  } finally {
+    assessmentSaveBusy.value = null
+  }
+}
+
+async function saveExaminerAssignment(assignment: any, assigned: boolean) {
+  if (!selectedFacultyCanReceiveAllocations.value || !selectedFacultyHasCourse.value || !assessmentCourseId.value) return
+  if (!assignment.isAssessment) return
+
+  assessmentSaveBusy.value = `examiner-assignment:${assignment.id}`
+  try {
+    await $fetch('/api/admin/canvas/assessment-examiner-assignment', {
+      method: 'POST',
+      body: {
+        examinerId: selectedExaminerId.value,
+        scope: assessmentScope.value,
+        canvasCourseId: assessmentCourseId.value,
+        canvasAssignmentId: assignment.id,
+        assigned,
+      },
+    })
+    await refreshAssessmentConfig()
+    showSuccess('Examiner assignment allocation updated', assigned
+      ? 'The Examiner is assigned to this assessment.'
+      : 'The Examiner allocation for this assessment has been removed.')
+  } catch (err: any) {
+    showError('Could not update Examiner assignment allocation', err?.data?.statusMessage || err.message)
   } finally {
     assessmentSaveBusy.value = null
   }
@@ -262,29 +396,116 @@ onMounted(async () => {
                     @update:model-value="saveAssessmentCourse"
                   />
                 </div>
+
+                <div
+                  v-if="assessmentCourseId && assessmentCourseEnabled && selectedFacultyCanReceiveAllocations"
+                  class="flex items-center justify-between gap-3 rounded-lg border border-default p-3"
+                >
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium text-highlighted">Assign this course to selected Examiner</p>
+                    <p class="text-xs text-muted">
+                      Individual course access for {{ selectedFaculty?.name }}. Assignment-level access is configured separately below.
+                    </p>
+                  </div>
+                  <USwitch
+                    :model-value="selectedFacultyHasCourse"
+                    :disabled="assessmentSaveBusy === 'examiner-course'"
+                    @update:model-value="saveExaminerCourse"
+                  />
+                </div>
+                <div
+                  v-else-if="assessmentCourseId && assessmentCourseEnabled && selectedFaculty && selectedFacultyHasScope && !selectedFacultyCanReceiveAllocations"
+                  class="rounded-lg border border-dashed border-default p-3 text-xs text-warning"
+                >
+                  This Examiner identity is inactive or conflicted. Resolve the identity before granting new course or assignment access.
+                </div>
+                <div
+                  v-else-if="assessmentCourseId && assessmentCourseEnabled && selectedFaculty && !selectedFacultyHasScope"
+                  class="rounded-lg border border-dashed border-default p-3 text-xs text-muted"
+                >
+                  Assign the selected Faculty member to the current scope before granting course access.
+                </div>
               </div>
             </UCard>
 
             <UCard>
-              <h3 class="font-semibold text-highlighted">Examiner scope access</h3>
+              <h3 class="font-semibold text-highlighted">Find and assign an Examiner</h3>
               <p class="text-xs text-muted mt-1 mb-3">
-                Assign active teaching Examiners to this scope. This does not grant access to Final Project assignments.
+                Search the active teaching Faculty directory. An existing Examiner identity is reused; a new one is created only when a scope is assigned. This does not change Final Project allocations.
               </p>
-              <div v-if="assessmentConfigLoading" class="text-sm text-muted py-4">Loading Examiners…</div>
-              <div v-else-if="assessmentExaminers.length === 0" class="text-sm text-muted py-4">
-                No active Examiners found.
+
+              <form class="flex flex-col sm:flex-row gap-2 mb-3" @submit.prevent="searchFaculty">
+                <UInput
+                  v-model="facultySearchTerm"
+                  icon="i-lucide-search"
+                  placeholder="Search Faculty name or email"
+                  class="flex-1"
+                />
+                <UButton type="submit" :loading="facultySearchLoading" :disabled="facultySearchTerm.trim().length < 2">
+                  Search Faculty
+                </UButton>
+              </form>
+
+              <div v-if="facultySearchLoading" class="text-sm text-muted py-3">
+                Searching active teaching Faculty…
               </div>
-              <div v-else class="divide-y divide-default">
-                <div v-for="examiner in assessmentExaminers" :key="examiner.id" class="flex items-center justify-between gap-3 py-2.5">
-                  <div class="min-w-0">
-                    <p class="text-sm font-medium text-highlighted">{{ examiner.name || examiner.email }}</p>
-                    <p class="text-xs text-muted truncate">{{ examiner.email }}</p>
+              <div v-else-if="facultySearchResults.length" class="divide-y divide-default border-y border-default mb-4">
+                <button
+                  v-for="faculty in facultySearchResults"
+                  :key="faculty.id"
+                  type="button"
+                  class="w-full flex items-center justify-between gap-3 py-2.5 text-left hover:bg-elevated/50"
+                  :class="selectedFaculty?.id === faculty.id ? 'bg-elevated' : ''"
+                  @click="selectFaculty(faculty)"
+                >
+                  <span class="min-w-0">
+                    <span class="block text-sm font-medium text-highlighted">{{ faculty.name }}</span>
+                    <span class="block text-xs text-muted truncate">{{ faculty.email }}</span>
+                  </span>
+                  <UBadge v-if="faculty.examinerConflict" color="error" variant="subtle">Identity conflict</UBadge>
+                  <UBadge v-else-if="faculty.examiner && !faculty.examiner.isActive" color="warning" variant="subtle">Inactive Examiner</UBadge>
+                  <UBadge v-else-if="faculty.examiner" color="success" variant="subtle">Existing Examiner</UBadge>
+                  <UBadge v-else color="neutral" variant="subtle">No Examiner yet</UBadge>
+                </button>
+              </div>
+              <div v-else-if="facultySearchTerm.trim().length >= 2" class="text-sm text-muted py-3">
+                No active teaching Faculty matched this search.
+              </div>
+
+              <div v-if="selectedFaculty" class="rounded-lg border border-default p-3 space-y-3">
+                <div>
+                  <p class="text-sm font-semibold text-highlighted">{{ selectedFaculty.name }}</p>
+                  <p class="text-xs text-muted">{{ selectedFaculty.email }}</p>
+                  <p v-if="selectedFaculty.examiner?.id" class="text-xs text-muted mt-1">
+                    Examiner ID: {{ selectedFaculty.examiner.id }}
+                  </p>
+                </div>
+
+                <div v-if="selectedFaculty.examinerConflict" class="text-sm text-error">
+                  Multiple Examiner records match this Faculty email. Resolve the identity conflict before changing access.
+                </div>
+                <div v-else-if="selectedFaculty.examiner && !selectedFaculty.examiner.isActive" class="text-sm text-warning">
+                  This Faculty member has an inactive Examiner record. It will not be reactivated automatically, and new course or assignment allocations are blocked.
+                </div>
+
+                <div class="flex items-center justify-between gap-3 border-t border-default pt-3">
+                  <div>
+                    <p class="text-sm font-medium text-highlighted">
+                      {{ assessmentScope === 'canvas_bachelor' ? 'Canvas Bachelor' : 'Canvas Masters' }} scope
+                    </p>
+                    <p class="text-xs text-muted">Required before assigning individual courses.</p>
                   </div>
                   <USwitch
-                    :model-value="examinerHasScope(examiner.id)"
-                    :disabled="assessmentSaveBusy === `examiner:${examiner.id}`"
-                    @update:model-value="saveExaminerScope(examiner.id, $event)"
+                    :model-value="selectedFacultyHasScope"
+                    :disabled="assessmentSaveBusy === 'examiner-scope'
+                      || selectedFaculty.examinerConflict
+                      || (selectedFaculty.examiner && !selectedFaculty.examiner.isActive && !selectedFacultyHasScope)"
+                    @update:model-value="saveExaminerScope"
                   />
+                </div>
+
+                <div v-if="selectedFacultyHasScope" class="text-xs text-success">
+                  Scope assigned. Select a globally enabled course to manage this Examiner's individual course access.
                 </div>
               </div>
             </UCard>
@@ -357,20 +578,45 @@ onMounted(async () => {
                 No assignments match this search and filter.
               </div>
               <div v-else class="divide-y divide-default">
-              <div v-for="assignment in filteredAssessmentAssignments" :key="assignment.id" class="flex items-center justify-between gap-3 py-3">
-                <div class="min-w-0">
-                  <p class="text-sm font-medium text-highlighted">{{ assignment.name }}</p>
-                  <p class="text-xs text-muted">
-                    ID {{ assignment.id }} · {{ assignment.pointsPossible ?? '—' }} points
-                    <span v-if="assignment.dueAt"> · Due {{ formatDate(assignment.dueAt) }}</span>
-                  </p>
+                <div
+                  v-for="assignment in filteredAssessmentAssignments"
+                  :key="assignment.id"
+                  class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 py-3"
+                >
+                  <div class="min-w-0">
+                    <p class="text-sm font-medium text-highlighted">{{ assignment.name }}</p>
+                    <p class="text-xs text-muted">
+                      ID {{ assignment.id }} · {{ assignment.pointsPossible ?? '—' }} points
+                      <span v-if="assignment.dueAt"> · Due {{ formatDate(assignment.dueAt) }}</span>
+                    </p>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-4 sm:justify-end">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs text-muted">Global assessment</span>
+                      <USwitch
+                        :model-value="assignment.isAssessment"
+                        :disabled="assessmentSaveBusy === `assignment:${assignment.id}`"
+                        @update:model-value="saveAssessmentAssignment(assignment, $event)"
+                      />
+                    </div>
+
+                    <div
+                      v-if="selectedFaculty"
+                      class="flex items-center gap-2"
+                    >
+                      <span class="text-xs text-muted">Examiner access</span>
+                      <USwitch
+                        :model-value="examinerHasAssignment(assignment.id)"
+                        :disabled="!selectedFacultyCanReceiveAllocations
+                          || !selectedFacultyHasCourse
+                          || !assignment.isAssessment
+                          || assessmentSaveBusy === `examiner-assignment:${assignment.id}`"
+                        @update:model-value="saveExaminerAssignment(assignment, $event)"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <USwitch
-                  :model-value="assignment.isAssessment"
-                  :disabled="assessmentSaveBusy === `assignment:${assignment.id}`"
-                  @update:model-value="saveAssessmentAssignment(assignment, $event)"
-                />
-              </div>
               </div>
             </div>
           </UCard>
