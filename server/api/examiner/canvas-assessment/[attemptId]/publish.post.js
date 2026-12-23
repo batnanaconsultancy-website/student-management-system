@@ -43,6 +43,7 @@ async function markPublished(service, jobId, lockToken, canvasResponse) {
     .from('canvas_grade_publish_jobs')
     .update({
       status: 'published',
+      published_at: new Date().toISOString(),
       canvas_grade_response: canvasResponse,
       locked_at: null,
       locked_by: null,
@@ -52,7 +53,7 @@ async function markPublished(service, jobId, lockToken, canvasResponse) {
     .eq('id', jobId)
     .eq('status', 'processing')
     .eq('locked_by', lockToken)
-    .select('id, status, created_at, canvas_grade_response, audit_logged_at, audit_error')
+    .select('id, status, created_at, published_at, canvas_grade_response, audit_logged_at, audit_error')
     .maybeSingle()
 
   if (error) throw error
