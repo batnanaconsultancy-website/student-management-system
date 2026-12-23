@@ -16,6 +16,51 @@ const assignments = ref<any[]>([])
 const loading = ref(true)
 const canvasAssessments = ref<any>({ scopes: [], courses: [], assignments: [], attempts: [] })
 const canvasAssessmentsLoading = ref(true)
+const canvasRefreshBusy = ref(false)
+const canvasRefreshMessage = ref('')
+const completionBusy = ref<Record<string, boolean>>({})
+const completionResults = ref<Record<string, any>>({})
+const completionExplanations = ref<Record<string, string>>({})
+const completionErrors = ref<Record<string, string>>({})
+
+async function refreshCanvasAssessments() {
+  canvasRefreshBusy.value = true
+  canvasRefreshMessage.value = ''
+  try {
+    const res: any = await $fetch('/api/examiner/canvas-assessments/refresh', { method: 'POST' })
+    await fetchCanvasAssessments()
+    const result = res?.data || {}
+    canvasRefreshMessage.value =
+      `Refreshed ${result.assignmentsRefreshed || 0} assessments; fetched ${result.submissionsFetched || 0} submissions and captured ${result.attemptsCaptured || 0} attempts.`
+  } catch (err: any) {
+    canvasRefreshMessage.value = err?.data?.statusMessage || err?.message || 'Canvas assessment refresh failed.'
+  } finally {
+    canvasRefreshBusy.value = false
+  }
+}
+
+async function submitCompletionDeclaration(scope: string) {
+  completionBusy.value[scope] = true
+  completionErrors.value[scope] = ''
+  try {
+    const explanation = completionExplanations.value[scope]?.trim() || null
+    const res: any = await $fetch('/api/examiner/canvas-assessments/completion', {
+      method: 'POST',
+      body: { scope, explanation },
+    })
+    const result = res?.data || {}
+    if (result.requiresExplanation) {
+      completionResults.value[scope] = result
+      return
+    }
+    completionResults.value[scope] = { ...result, saved: true }
+    completionExplanations.value[scope] = ''
+  } catch (err: any) {
+    completionErrors.value[scope] = err?.data?.statusMessage || err?.message || 'Unable to save completion declaration.'
+  } finally {
+    completionBusy.value[scope] = false
+  }
+}
 
 async function fetchAssignments() {
   loading.value = true
@@ -88,6 +133,62 @@ function canOpen(entry: any) {
             <p class="text-xs text-muted mt-0.5">Assignments from the Canvas Bachelor and Masters scopes assigned to you.</p>
           </div>
           <UBadge color="info" variant="subtle">AI-assisted review</UBadge>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 mb-4">
+          <UButton size="sm" variant="outline" icon="i-lucide-refresh-cw" :loading="canvasRefreshBusy" @click="refreshCanvasAssessments">
+            Refresh Canvas assessment submissions
+          </UButton>
+          <UButton size="sm" variant="ghost" to="/examiner/canvas-history">
+            Preview past assignments graded
+          </UButton>
+        </div>
+        <UAlert
+          v-if="canvasRefreshMessage"
+          color="info"
+          variant="subtle"
+          :description="canvasRefreshMessage"
+          class="mb-4"
+        />
+        <div v-if="canvasAssessments.scopes.length" class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5">
+          <UCard v-for="scope in canvasAssessments.scopes" :key="scope" :ui="{ body: 'space-y-3' }">
+            <div>
+              <p class="text-sm font-semibold text-highlighted">
+                {{ scope === 'canvas_bachelor' ? 'Bachelor' : 'Masters' }} completion
+              </p>
+              <p class="text-xs text-muted">Declare completion of your currently allocated assessment work in this scope.</p>
+            </div>
+            <UAlert
+              v-if="completionResults[scope]?.requiresExplanation"
+              color="warning"
+              variant="subtle"
+              title="Ungraded submissions remain"
+              :description="`${completionResults[scope].remainingCount} of ${completionResults[scope].eligibleCount} eligible submissions remain ungraded. An explanation is required to continue.`"
+            />
+            <UAlert
+              v-else-if="completionResults[scope]?.saved"
+              color="success"
+              variant="subtle"
+              title="Completion declaration saved"
+              :description="`Declared ${new Date(completionResults[scope].declaredAt).toLocaleString()}. ${completionResults[scope].gradedCount} graded; ${completionResults[scope].remainingCount} remaining; ${completionResults[scope].publishedCount} published.`"
+            />
+            <UAlert v-if="completionErrors[scope]" color="error" variant="subtle" :description="completionErrors[scope]" />
+            <UTextarea
+              v-if="completionResults[scope]?.requiresExplanation"
+              v-model="completionExplanations[scope]"
+              :rows="3"
+              :maxlength="4000"
+              placeholder="Explain why eligible submissions remain ungraded..."
+            />
+            <UButton
+              size="sm"
+              :loading="completionBusy[scope]"
+              :disabled="completionBusy[scope] || (completionResults[scope]?.requiresExplanation && !completionExplanations[scope]?.trim())"
+              @click="submitCompletionDeclaration(scope)"
+            >
+              {{ completionResults[scope]?.requiresExplanation ? 'Submit explanation and declare completion' : 'Review progress and declare completion' }}
+            </UButton>
+          </UCard>
         </div>
 
         <div v-if="canvasAssessmentsLoading" class="space-y-2">

@@ -285,6 +285,34 @@ async function saveExaminerCourse(assigned: boolean) {
   }
 }
 
+async function bulkAllocateExaminerAssessments() {
+  if (!selectedFacultyCanReceiveAllocations.value || !selectedFacultyHasCourse.value
+    || !assessmentCourseEnabled.value || !assessmentCourseId.value
+    || !selectedExaminerId.value || selectedAssessmentAssignmentCount.value === 0) return
+
+  assessmentSaveBusy.value = 'examiner-bulk'
+  try {
+    const result = await $fetch('/api/admin/canvas/assessment-examiner-bulk-assign', {
+      method: 'POST',
+      body: {
+        examinerId: selectedExaminerId.value,
+        scope: assessmentScope.value,
+        canvasCourseId: assessmentCourseId.value,
+      },
+    })
+    await refreshAssessmentConfig()
+    const allocation = result?.data || {}
+    showSuccess(
+      'Bulk Examiner allocation completed',
+      `${allocation.newAllocations ?? 0} new allocations created; ${allocation.alreadyAllocated ?? 0} were already allocated across ${allocation.selectedAssessments ?? selectedAssessmentAssignmentCount.value} selected assessments.`
+    )
+  } catch (err: any) {
+    showError('Could not bulk allocate Examiner assessments', err?.data?.statusMessage || err.message)
+  } finally {
+    assessmentSaveBusy.value = null
+  }
+}
+
 async function saveExaminerAssignment(assignment: any, assigned: boolean) {
   if (!selectedFacultyCanReceiveAllocations.value || !selectedFacultyHasCourse.value || !assessmentCourseId.value) return
   if (!assignment.isAssessment) return
@@ -355,6 +383,19 @@ onMounted(async () => {
     <template #body>
       <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <p class="text-sm text-muted">
+              Manage Examiner access and review allocation history and grading progress.
+            </p>
+            <UButton
+              to="/admin/canvas-assessment-examiner-history"
+              color="neutral"
+              variant="outline"
+              icon="i-lucide-history"
+            >
+              Examiner history &amp; progress
+            </UButton>
+          </div>
           <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
             <UCard>
               <div class="flex items-start justify-between gap-3 mb-4">
@@ -541,6 +582,26 @@ onMounted(async () => {
                 <span>{{ assessmentAssignments.length }} discovered</span>
                 <span>{{ selectedAssessmentAssignmentCount }} selected</span>
                 <span>{{ unselectedAssessmentAssignmentCount }} not selected</span>
+              </div>
+
+              <div v-if="selectedFaculty" class="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <p class="text-xs text-muted">
+                  Bulk allocation applies to all globally enabled assessments in this course and scope.
+                </p>
+                <UButton
+                  size="sm"
+                  icon="i-lucide-list-check"
+                  :loading="assessmentSaveBusy === 'examiner-bulk'"
+                  :disabled="!selectedFacultyCanReceiveAllocations
+                    || !selectedFacultyHasCourse
+                    || !assessmentCourseEnabled
+                    || !assessmentCourseId
+                    || selectedAssessmentAssignmentCount === 0
+                    || assessmentSaveBusy !== null"
+                  @click="bulkAllocateExaminerAssessments"
+                >
+                  Allocate all selected assessments ({{ selectedAssessmentAssignmentCount }})
+                </UButton>
               </div>
 
               <UInput

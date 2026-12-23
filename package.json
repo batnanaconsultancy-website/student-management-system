@@ -10,7 +10,7 @@
     "preview": "nuxt preview",
     "postinstall": "nuxt prepare",
     "update-slack-ids": "node scripts/update_slack_ids.js",
-    "test:canvas-ai-grader": "node --test tests/canvas-ai-grader.test.js tests/canvas-evidence-extractor.test.js tests/canvas-evidence-path.test.js tests/canvas-feedback-admin-test-endpoints.test.js tests/final-project-canvas-progress-policy.test.js",
+    "test:canvas-ai-grader": "node --test tests/canvas-ai-grader.test.js tests/canvas-evidence-extractor.test.js tests/canvas-evidence-path.test.js tests/canvas-feedback-admin-test-endpoints.test.js tests/final-project-canvas-progress-policy.test.js tests/canvas-examiner-lifecycle-history.test.js",
     "test:admin-attendance": "node --test tests/admin-attendance-cohort-exclusions.test.js"
   },
   "dependencies": {

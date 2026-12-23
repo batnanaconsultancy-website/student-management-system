@@ -72,6 +72,177 @@ async function archiveSubmissionAttachments(supabase, courseId, assignmentId, st
   return archived
 }
 
+
+export async function captureCanvasAssignmentAttempts(
+  supabase, canvasCourseId, assignmentId, usableSubmissions, studentIdByCanvasUserId,
+) {
+  const canvasUserIds = [...new Set(
+    usableSubmissions
+      .map((submission) => submission.user?.id ?? submission.user_id)
+      .filter((id) => id !== null && id !== undefined)
+      .map(String),
+  )]
+
+  if (canvasUserIds.length > 0) {
+    const { data: existingStudents, error: existingStudentsError } = await supabase
+      .from('canvas_students')
+      .select('id, canvas_user_id')
+      .in('canvas_user_id', canvasUserIds)
+
+    if (existingStudentsError) {
+      throw createError({ statusCode: 500, statusMessage: existingStudentsError.message })
+    }
+
+    for (const row of existingStudents || []) {
+      studentIdByCanvasUserId.set(String(row.canvas_user_id), row.id)
+    }
+  }
+
+  const missingUsers = usableSubmissions
+    .map((submission) => submission.user)
+    .filter((user) => user?.id && !studentIdByCanvasUserId.has(String(user.id)))
+
+  if (missingUsers.length > 0) {
+    const dedupedRows = [...new Map(missingUsers.map((u) => [u.id, u])).values()].map((u) => ({
+      canvas_user_id: u.id,
+      name: u.name || u.short_name || null,
+      email: u.email || u.login_id || null,
+      synced_at: new Date().toISOString(),
+    }))
+
+    const { data: extraStudents, error: extraStudentsError } = await supabase
+      .from('canvas_students')
+      .upsert(dedupedRows, { onConflict: 'canvas_user_id' })
+      .select('id, canvas_user_id')
+
+    if (extraStudentsError) {
+      throw createError({ statusCode: 500, statusMessage: extraStudentsError.message })
+    }
+    for (const row of extraStudents) {
+      studentIdByCanvasUserId.set(String(row.canvas_user_id), row.id)
+    }
+  }
+
+  // Capture every attempt returned by Canvas's submission_history.
+  let attemptsCaptured = 0
+  for (const submission of usableSubmissions) {
+    const canvasUserId = submission.user?.id ?? submission.user_id
+    const canvasStudentId = studentIdByCanvasUserId.get(String(canvasUserId))
+    if (!canvasStudentId) continue
+
+    const hasSubmissionHistory = Array.isArray(submission.submission_history) && submission.submission_history.length > 0
+    const hasCurrentSubmission = Boolean(
+      submission.submitted_at || submission.submission_type || submission.body || submission.url ||
+      submission.attachments?.length || ['submitted', 'graded', 'pending_review'].includes(submission.workflow_state) || Number(submission.attempt) > 0 ||
+      submission.score !== null && submission.score !== undefined || submission.graded_at
+    )
+    if (!hasSubmissionHistory && !hasCurrentSubmission) continue
+
+    const history = Array.isArray(submission.submission_history) && submission.submission_history.length
+      ? [...submission.submission_history]
+      : [submission]
+    const latestAttempt = Number(submission.attempt) || null
+    if (latestAttempt && !history.some((item) => Number(item?.attempt) === latestAttempt)) {
+      history.push(submission)
+    }
+
+    for (let index = 0; index < history.length; index += 1) {
+      const item = history[index] || {}
+      const attemptNumber = Number(item.attempt) || (history.length === 1 ? (latestAttempt || 1) : index + 1)
+      if (!Number.isInteger(attemptNumber) || attemptNumber < 1) continue
+
+      const isLatestAttempt = latestAttempt
+        ? attemptNumber === latestAttempt
+        : index === history.length - 1
+      const isCurrentSnapshot = isLatestAttempt || history.length === 1
+      const sourceAttachments = item.attachments?.length ? item.attachments : (isCurrentSnapshot ? submission.attachments || [] : [])
+      const evidenceMetadata = {
+        submission_type: item.submission_type || (isCurrentSnapshot ? submission.submission_type : null) || null,
+        submitted_at: item.submitted_at || (isCurrentSnapshot ? submission.submitted_at : null) || null,
+        body: item.body ?? (isCurrentSnapshot ? submission.body : null),
+        url: item.url ?? (isCurrentSnapshot ? submission.url : null),
+        attachments: sourceAttachments.map((file) => ({
+          id: file.id ?? null,
+          filename: file.filename || file.display_name || null,
+          display_name: file.display_name || null,
+          content_type: file['content-type'] || file.content_type || null,
+          size: Number(file.size) || null,
+        })),
+        rubric_assessment: item.rubric_assessment || (isCurrentSnapshot ? submission.rubric_assessment : null) || null,
+      }
+      const contentHash = createHash('sha256').update(stableJson(evidenceMetadata)).digest('hex')
+      if (isLatestAttempt) {
+        const { error: clearLatestError } = await supabase
+          .from('canvas_submission_attempts')
+          .update({ is_latest: false })
+          .eq('canvas_course_id', canvasCourseId)
+          .eq('canvas_assignment_id', assignmentId)
+          .eq('canvas_student_id', canvasStudentId)
+          .neq('attempt', attemptNumber)
+        if (clearLatestError) {
+          throw createError({ statusCode: 500, statusMessage: clearLatestError.message })
+        }
+        const { error: markLatestError } = await supabase
+          .from('canvas_submission_attempts')
+          .update({ is_latest: true })
+          .eq('canvas_course_id', canvasCourseId)
+          .eq('canvas_assignment_id', assignmentId)
+          .eq('canvas_student_id', canvasStudentId)
+          .eq('attempt', attemptNumber)
+        if (markLatestError) {
+          throw createError({ statusCode: 500, statusMessage: markLatestError.message })
+        }
+      }
+
+      const { data: existingAttempt, error: existingAttemptError } = await supabase
+        .from('canvas_submission_attempts')
+        .select('id, content_sha256')
+        .eq('canvas_course_id', canvasCourseId)
+        .eq('canvas_assignment_id', assignmentId)
+        .eq('canvas_student_id', canvasStudentId)
+        .eq('attempt', attemptNumber)
+        .maybeSingle()
+      if (existingAttemptError) {
+        throw createError({ statusCode: 500, statusMessage: existingAttemptError.message })
+      }
+      if (existingAttempt?.content_sha256 === contentHash) continue
+
+      const archivedAttachments = await archiveSubmissionAttachments(
+        supabase, canvasCourseId, assignmentId, canvasStudentId, attemptNumber,
+        sourceAttachments,
+      )
+      const rawPayload = item === submission
+        ? Object.fromEntries(Object.entries(submission).filter(([key]) => key !== 'submission_history'))
+        : item
+
+      const { error: attemptError } = await supabase
+        .from('canvas_submission_attempts')
+        .upsert({
+          canvas_course_id: canvasCourseId,
+          canvas_assignment_id: assignmentId,
+          canvas_student_id: canvasStudentId,
+          attempt: attemptNumber,
+          is_latest: isLatestAttempt,
+          submission_type: evidenceMetadata.submission_type,
+          submitted_at: evidenceMetadata.submitted_at,
+          body: evidenceMetadata.body,
+          url: evidenceMetadata.url,
+          attachments: archivedAttachments,
+          rubric_assessment: evidenceMetadata.rubric_assessment,
+          raw_payload: rawPayload,
+          content_sha256: contentHash,
+          captured_at: new Date().toISOString(),
+        }, { onConflict: 'canvas_course_id,canvas_assignment_id,canvas_student_id,attempt' })
+      if (attemptError) {
+        throw createError({ statusCode: 500, statusMessage: `Could not preserve Canvas attempt ${attemptNumber}: ${attemptError.message}` })
+      }
+      attemptsCaptured += 1
+    }
+  }
+
+  return { attemptsCaptured }
+}
+
 // server/utils/canvasSync.js
 //
 // The actual "pull everything for one course from Canvas and upsert it"
@@ -211,31 +382,6 @@ export async function syncCanvasCourse(supabase, canvasCourseId) {
     const submissions = await listAssignmentSubmissions(canvasCourseId, assignment.id)
     const usableSubmissions = submissions.filter((s) => s.user_id || s.user?.id)
 
-    const missingUsers = usableSubmissions
-      .map((s) => s.user)
-      .filter((u) => u?.id && !studentIdByCanvasUserId.has(u.id))
-
-    if (missingUsers.length > 0) {
-      const dedupedRows = [...new Map(missingUsers.map((u) => [u.id, u])).values()].map((u) => ({
-        canvas_user_id: u.id,
-        name: u.name || u.short_name || null,
-        email: u.email || u.login_id || null,
-        synced_at: new Date().toISOString(),
-      }))
-
-      const { data: extraStudents, error: extraStudentsError } = await supabase
-        .from('canvas_students')
-        .upsert(dedupedRows, { onConflict: 'canvas_user_id' })
-        .select('id, canvas_user_id')
-
-      if (extraStudentsError) {
-        throw createError({ statusCode: 500, statusMessage: extraStudentsError.message })
-      }
-      for (const row of extraStudents) {
-        studentIdByCanvasUserId.set(row.canvas_user_id, row.id)
-      }
-    }
-
     const submissionRows = usableSubmissions
       .map((s) => {
         const canvasUserId = s.user?.id ?? s.user_id
@@ -274,121 +420,9 @@ export async function syncCanvasCourse(supabase, canvasCourseId) {
       submissionCount += submissionRows.length
     }
 
-    // Capture every attempt returned by Canvas's submission_history. The
-    // legacy canvas_submissions row above remains the current-state view.
-    for (const submission of usableSubmissions) {
-      const canvasUserId = submission.user?.id ?? submission.user_id
-      const canvasStudentId = studentIdByCanvasUserId.get(canvasUserId)
-      if (!canvasStudentId) continue
-
-      const hasSubmissionHistory = Array.isArray(submission.submission_history) && submission.submission_history.length > 0
-      const hasCurrentSubmission = Boolean(
-        submission.submitted_at || submission.submission_type || submission.body || submission.url ||
-        submission.attachments?.length || ['submitted', 'graded', 'pending_review'].includes(submission.workflow_state) || Number(submission.attempt) > 0 ||
-        submission.score !== null && submission.score !== undefined || submission.graded_at
-      )
-      if (!hasSubmissionHistory && !hasCurrentSubmission) continue
-
-      const history = Array.isArray(submission.submission_history) && submission.submission_history.length
-        ? [...submission.submission_history]
-        : [submission]
-      const latestAttempt = Number(submission.attempt) || null
-      if (latestAttempt && !history.some((item) => Number(item?.attempt) === latestAttempt)) {
-        history.push(submission)
-      }
-
-      for (let index = 0; index < history.length; index += 1) {
-        const item = history[index] || {}
-        const attemptNumber = Number(item.attempt) || (history.length === 1 ? (latestAttempt || 1) : index + 1)
-        if (!Number.isInteger(attemptNumber) || attemptNumber < 1) continue
-
-        const isLatestAttempt = latestAttempt
-          ? attemptNumber === latestAttempt
-          : index === history.length - 1
-        const isCurrentSnapshot = isLatestAttempt || history.length === 1
-        const sourceAttachments = item.attachments?.length ? item.attachments : (isCurrentSnapshot ? submission.attachments || [] : [])
-        const evidenceMetadata = {
-          submission_type: item.submission_type || (isCurrentSnapshot ? submission.submission_type : null) || null,
-          submitted_at: item.submitted_at || (isCurrentSnapshot ? submission.submitted_at : null) || null,
-          body: item.body ?? (isCurrentSnapshot ? submission.body : null),
-          url: item.url ?? (isCurrentSnapshot ? submission.url : null),
-          attachments: sourceAttachments.map((file) => ({
-            id: file.id ?? null,
-            filename: file.filename || file.display_name || null,
-            display_name: file.display_name || null,
-            content_type: file['content-type'] || file.content_type || null,
-            size: Number(file.size) || null,
-          })),
-          rubric_assessment: item.rubric_assessment || (isCurrentSnapshot ? submission.rubric_assessment : null) || null,
-        }
-        const contentHash = createHash('sha256').update(stableJson(evidenceMetadata)).digest('hex')
-        if (isLatestAttempt) {
-          const { error: clearLatestError } = await supabase
-            .from('canvas_submission_attempts')
-            .update({ is_latest: false })
-            .eq('canvas_course_id', canvasCourseId)
-            .eq('canvas_assignment_id', assignment.id)
-            .eq('canvas_student_id', canvasStudentId)
-            .neq('attempt', attemptNumber)
-          if (clearLatestError) {
-            throw createError({ statusCode: 500, statusMessage: clearLatestError.message })
-          }
-          const { error: markLatestError } = await supabase
-            .from('canvas_submission_attempts')
-            .update({ is_latest: true })
-            .eq('canvas_course_id', canvasCourseId)
-            .eq('canvas_assignment_id', assignment.id)
-            .eq('canvas_student_id', canvasStudentId)
-            .eq('attempt', attemptNumber)
-          if (markLatestError) {
-            throw createError({ statusCode: 500, statusMessage: markLatestError.message })
-          }
-        }
-
-        const { data: existingAttempt, error: existingAttemptError } = await supabase
-          .from('canvas_submission_attempts')
-          .select('id, content_sha256')
-          .eq('canvas_course_id', canvasCourseId)
-          .eq('canvas_assignment_id', assignment.id)
-          .eq('canvas_student_id', canvasStudentId)
-          .eq('attempt', attemptNumber)
-          .maybeSingle()
-        if (existingAttemptError) {
-          throw createError({ statusCode: 500, statusMessage: existingAttemptError.message })
-        }
-        if (existingAttempt?.content_sha256 === contentHash) continue
-
-        const archivedAttachments = await archiveSubmissionAttachments(
-          supabase, canvasCourseId, assignment.id, canvasStudentId, attemptNumber,
-          sourceAttachments,
-        )
-        const rawPayload = item === submission
-          ? Object.fromEntries(Object.entries(submission).filter(([key]) => key !== 'submission_history'))
-          : item
-
-        const { error: attemptError } = await supabase
-          .from('canvas_submission_attempts')
-          .upsert({
-            canvas_course_id: canvasCourseId,
-            canvas_assignment_id: assignment.id,
-            canvas_student_id: canvasStudentId,
-            attempt: attemptNumber,
-            is_latest: isLatestAttempt,
-            submission_type: evidenceMetadata.submission_type,
-            submitted_at: evidenceMetadata.submitted_at,
-            body: evidenceMetadata.body,
-            url: evidenceMetadata.url,
-            attachments: archivedAttachments,
-            rubric_assessment: evidenceMetadata.rubric_assessment,
-            raw_payload: rawPayload,
-            content_sha256: contentHash,
-            captured_at: new Date().toISOString(),
-          }, { onConflict: 'canvas_course_id,canvas_assignment_id,canvas_student_id,attempt' })
-        if (attemptError) {
-          throw createError({ statusCode: 500, statusMessage: `Could not preserve Canvas attempt ${attemptNumber}: ${attemptError.message}` })
-        }
-      }
-    }
+    await captureCanvasAssignmentAttempts(
+      supabase, canvasCourseId, assignment.id, usableSubmissions, studentIdByCanvasUserId,
+    )
   }
 
   // 5. Competencies (Canvas "outcomes") -- one Canvas request set for the
