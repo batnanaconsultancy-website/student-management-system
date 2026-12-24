@@ -564,8 +564,7 @@ onMounted(loadAssessment)
                   <span class="text-sm text-muted"> / {{ aiCriteriaTotalMaximum ?? '—' }}</span>
                 </p>
                 <p class="text-lg font-semibold text-highlighted tabular-nums">
-                  {{ aiPercentageScore === null ? '—' : `${aiPercentageScore} / 100` }}
-                  <span class="text-sm text-muted">({{ aiPercentageScore === null ? '—' : `${aiPercentageScore}%` }})</span>
+                  {{ aiPercentageScore === null ? '—' : `${aiPercentageScore}%` }}
                 </p>
                 <UBadge color="info" variant="subtle">Advisory only</UBadge>
               </div>
@@ -577,8 +576,7 @@ onMounted(loadAssessment)
                   <span class="text-sm text-muted"> / {{ criteriaTotalMaximum ?? '—' }}</span>
                 </p>
                 <p class="text-lg font-semibold text-highlighted tabular-nums">
-                  {{ examinerPercentageScore === null ? '—' : `${examinerPercentageScore} / 100` }}
-                  <span class="text-sm text-muted">({{ examinerPercentageScore === null ? '—' : `${examinerPercentageScore}%` }})</span>
+                  {{ examinerPercentageScore === null ? '—' : `${examinerPercentageScore}%` }}
                 </p>
                 <UBadge
                   :color="assessment.latestReview?.status === 'approved'
