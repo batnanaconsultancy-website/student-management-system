@@ -20,6 +20,72 @@ const programFilter = ref('all')
 const cohortFilter = ref('all')
 const hideGraduated = ref(true)
 const hideFinalYearProject = ref(true)
+const selectedPeriod = ref("")
+const periodLoading = ref(false)
+const periodAttendance = ref<any[]>([])
+const periodPoints = ref<any[]>([])
+
+function currentPeriodStart() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Amsterdam",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(new Date())
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]))
+  const year = Number(values.year)
+  const month = Number(values.month)
+  if (month >= 4 && month <= 9) return `${year}-04-01`
+  if (month >= 10) return `${year}-10-01`
+  return `${year - 1}-10-01`
+}
+
+function nextPeriodStart(start: string) {
+  const [year, month] = start.split("-").map(Number)
+  return month === 4 ? `${year}-10-01` : `${year + 1}-04-01`
+}
+
+function periodLabel(start: string) {
+  const [year, month] = start.split("-").map(Number)
+  return month === 4
+    ? `1 April – 30 September ${year}`
+    : `1 October ${year} – 31 March ${year + 1}`
+}
+
+const periodOptions = computed(() => {
+  const options = []
+  const current = currentPeriodStart()
+  for (let start = "2023-04-01"; start <= current; start = nextPeriodStart(start)) {
+    options.push({ label: periodLabel(start), value: start })
+  }
+  return options.reverse()
+})
+
+async function fetchPeriodData() {
+  if (!selectedPeriod.value) return
+  periodLoading.value = true
+  try {
+    const [attendance, points] = await Promise.all([
+      $fetch("/api/admin/attendance-period-summary", {
+        query: { periodStart: selectedPeriod.value },
+      }),
+      $fetch("/api/assessment-management/bachelor-points", {
+        query: { periodStart: selectedPeriod.value },
+      }),
+    ])
+    periodAttendance.value = attendance?.data || []
+    periodPoints.value = points?.data || []
+  } catch (err: any) {
+    console.error("Failed to fetch attendance period summary:", err)
+    periodAttendance.value = []
+    periodPoints.value = []
+    showError(
+      "Could not load reporting period",
+      err?.data?.statusMessage || err?.message || "Please try again.",
+    )
+  } finally {
+    periodLoading.value = false
+  }
+}
 const sortKey = ref('total_attended')
 const sortDir = ref<'asc' | 'desc'>('desc')
 
@@ -42,7 +108,12 @@ async function fetchAttendance() {
   }
 }
 
-onMounted(fetchAttendance)
+selectedPeriod.value = currentPeriodStart()
+
+onMounted(() => {
+  fetchAttendance()
+  fetchPeriodData()
+})
 
 function toggleSort(key: string) {
   if (sortKey.value === key) {
@@ -165,6 +236,36 @@ const summary = computed(() => {
   }
 })
 
+const periodMetrics = computed(() => {
+  const visible = filtered.value
+  const visibleIds = new Set(visible.map(student => student.id))
+  const attendanceRows = periodAttendance.value.filter(row =>
+    visibleIds.has(row.student_id) &&
+    row.calendar_coverage_status === "matched" &&
+    row.scheduled_attended != null &&
+    row.scheduled_total != null
+  )
+  const attended = attendanceRows.reduce((sum, row) => sum + Number(row.scheduled_attended || 0), 0)
+  const scheduled = attendanceRows.reduce((sum, row) => sum + Number(row.scheduled_total || 0), 0)
+  const bachelorStudents = visible.filter(student => student.uses_ledger)
+  const bachelorIds = new Set(bachelorStudents.map(student => student.id))
+  const pointsRows = periodPoints.value.filter(row => bachelorIds.has(row.student_id))
+  const points = pointsRows.reduce((sum, row) => sum + Number(row.total_points || 0), 0)
+  const target = bachelorStudents.length * 140
+
+  return {
+    attendance: scheduled > 0 ? Math.round(attended * 100 / scheduled) : null,
+    attendanceStudents: attendanceRows.length,
+    points: target > 0 ? Math.round(points * 100 / target) : null,
+    bachelorStudents: bachelorStudents.length,
+  }
+})
+
+watch(selectedPeriod, () => {
+  currentPage.value = 1
+  fetchPeriodData()
+})
+
 const programItems = [
   { label: 'All Programs', value: 'all' },
   ...PROGRAM_OPTIONS,
@@ -218,6 +319,23 @@ const cohortItems = computed(() => [
         </UCard>
       </div>
 
+      <div v-if="cohortFilter !== 'all'" class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
+        <UCard>
+          <p class="text-xs text-muted uppercase">Scheduled meeting attendance · {{ periodLabel(selectedPeriod) }}</p>
+          <p class="text-2xl font-semibold">
+            {{ periodLoading ? "…" : periodMetrics.attendance == null ? "—" : `${periodMetrics.attendance}%` }}
+          </p>
+          <p class="text-xs text-muted">{{ periodMetrics.attendanceStudents }} calendar-matched students</p>
+        </UCard>
+        <UCard>
+          <p class="text-xs text-muted uppercase">Bachelor points progress · {{ periodLabel(selectedPeriod) }}</p>
+          <p class="text-2xl font-semibold">
+            {{ periodLoading ? "…" : periodMetrics.points == null ? "—" : `${periodMetrics.points}%` }}
+          </p>
+          <p class="text-xs text-muted">{{ periodMetrics.bachelorStudents }} Bachelor students · 140-point target</p>
+        </UCard>
+      </div>
+
       <p class="text-xs text-muted mb-4">
         Attendance % is relative to the highest attendee in the same cohort.
         Scheduled rates show attended/planned sessions through the reporting date.
@@ -261,6 +379,12 @@ const cohortItems = computed(() => [
           :items="cohortItems"
           value-key="value"
           class="w-52"
+        />
+        <USelect
+          v-model="selectedPeriod"
+          :items="periodOptions"
+          value-key="value"
+          class="w-64"
         />
       </div>
 

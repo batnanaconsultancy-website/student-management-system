@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { filterAdminAttendanceDisplayRows } from '~/utils/adminAttendanceCohorts.js'
 
 definePageMeta({
   layout: 'default',
@@ -87,6 +88,8 @@ const permissions = ref<ManagementPermissions>({
 const selectedPeriod = ref('')
 const selectedProgramId = ref('')
 const selectedCohortId = ref('')
+const hideGraduated = ref(true)
+const hideFinalYearProject = ref(true)
 const studentSearch = ref('')
 const recordSearch = ref('')
 
@@ -143,11 +146,18 @@ const cohortOptions = computed(() => {
     .sort((a, b) => a.label.localeCompare(b.label))
 })
 
-const scopedStudents = computed(() =>
+const programCohortStudents = computed(() =>
   students.value.filter(student =>
     (!selectedProgramId.value || student.program_id === selectedProgramId.value) &&
     (!selectedCohortId.value || student.cohort_id === selectedCohortId.value),
   ),
+)
+
+const scopedStudents = computed(() =>
+  filterAdminAttendanceDisplayRows(programCohortStudents.value, {
+    hideGraduated: hideGraduated.value,
+    hideFinalYearProject: hideFinalYearProject.value,
+  }),
 )
 
 const studentCount = computed(() => scopedStudents.value.length)
@@ -621,6 +631,18 @@ onMounted(async () => {
               </select>
             </div>
           </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-5 rounded-lg border border-default px-4 py-3">
+          <label class="flex items-center gap-2 text-sm text-highlighted">
+            <input v-model="hideGraduated" type="checkbox" class="rounded border-default" />
+            Hide Graduated
+          </label>
+          <label class="flex items-center gap-2 text-sm text-highlighted">
+            <input v-model="hideFinalYearProject" type="checkbox" class="rounded border-default" />
+            Hide Final Year Project
+          </label>
+          <span class="text-xs text-muted">Hidden cohorts are excluded from student totals and averages.</span>
         </div>
 
         <div v-if="loading && !pointsResponse" class="py-12 text-center text-sm text-muted">
