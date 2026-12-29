@@ -31,5 +31,14 @@ export default defineEventHandler(async (event) => {
 
   if (error) throw createError({ statusCode: 500, statusMessage: error.message })
 
-  return { data: data || [] }
+  const { data: extraTracks, error: extraTrackError } = await supabase
+    .from('student_extra_track_progress')
+    .select('*')
+    .order('scraped_at', { ascending: false })
+
+  if (extraTrackError) {
+    throw createError({ statusCode: 500, statusMessage: extraTrackError.message })
+  }
+
+  return { data: data || [], extra_tracks: extraTracks || [] }
 })

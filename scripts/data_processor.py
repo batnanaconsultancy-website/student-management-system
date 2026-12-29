@@ -1112,6 +1112,25 @@ class QwasarScraper:
         return merged_data
 
 
+def parse_qwasar_progress(value):
+    """Return a numeric Qwasar percentage, accepting both observed payload shapes."""
+    if isinstance(value, dict):
+        value = value.get("progress_percentage", value.get("completion_percentage"))
+    if isinstance(value, str):
+        value = value.strip()
+        if value.casefold() == "unknown" or not value:
+            return None
+        if value.endswith("%"):
+            value = value[:-1].strip()
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= result <= 100:
+        return None
+    return result
+
+
 class StudentDataProcessor:
     """Handles student data updates including extra data and season progress"""
     
@@ -1137,6 +1156,109 @@ class StudentDataProcessor:
         # student_duplicate_project_report rows readable without joins
         self.student_details_map = self._get_student_details_map()
     
+    AI_ENGINEERING_PROGRAM_IDS = {
+        "bd715dd5-dc5a-414a-98f9-660274fd60e0",  # AI/ML
+        "07bc935a-c743-4cab-b10c-a1d231eaf3e2",  # Software Engineering
+    }
+
+    EXTRA_TRACKS = {
+        "season-02-ai-engineering": {
+            "name": "Season 2 AI Engineering",
+            "labels": {"season 2 ai engineering", "season 02 ai engineering"},
+            "eligible_programs": AI_ENGINEERING_PROGRAM_IDS,
+        },
+        "season-01-arc-02": {
+            "name": "Season 01 Arc 02",
+            "labels": {"season 01 arc 02", "season 1 arc 2"},
+            "eligible_programs": None,  # Extra only when absent from primary programme.
+        },
+    }
+
+    def _capture_extra_track_progress(self, student_data, student_id, program_id, program_seasons):
+        """Persist approved optional tracks separately from primary season progress."""
+        season_progress = student_data.get("season_progress") or {}
+        observations = student_data.get("qwasar_project_observations") or []
+        details = self.student_details_map.get(student_id, {})
+        now = datetime.now().isoformat()
+        saved = 0
+
+        for raw_label, progress_data in season_progress.items():
+            normalized = " ".join(str(raw_label).casefold().split())
+            track_slug = next(
+                (slug for slug, config in self.EXTRA_TRACKS.items()
+                 if normalized in config["labels"]),
+                None,
+            )
+            if not track_slug:
+                continue
+
+            config = self.EXTRA_TRACKS[track_slug]
+            if config["eligible_programs"] is not None:
+                if program_id not in config["eligible_programs"]:
+                    print(
+                        f"[EXTRA TRACK] Skipping {config['name']} for {student_data.get('name')}: "
+                        "programme is not eligible"
+                    )
+                    continue
+            elif config["name"] in program_seasons:
+                # Arc 02 is part of the normal Software Engineering pathway.
+                continue
+
+            percentage = parse_qwasar_progress(progress_data)
+            if percentage is None:
+                print(
+                    f"[EXTRA TRACK] Recording {config['name']} for "
+                    f"{student_data.get('name')} with unknown progress "
+                    f"({progress_data!r}); retaining observed projects"
+                )
+
+            projects = []
+            for observation in observations:
+                if not isinstance(observation, dict) or observation.get("track_slug") != track_slug:
+                    continue
+                status = observation.get("completion_status")
+                if status not in ("COMPLETED", "IN_PROGRESS"):
+                    continue
+                projects.append({
+                    "project_slug": observation.get("project_slug"),
+                    "project_name": observation.get("project_name"),
+                    "project_url": observation.get("project_url"),
+                    "completion_status": status,
+                })
+
+            row = {
+                "student_id": student_id,
+                "student_username": details.get("username", student_data.get("name", "")),
+                "student_email": details.get("email", ""),
+                "student_first_name": details.get("first_name", ""),
+                "student_last_name": details.get("last_name", ""),
+                "track_slug": track_slug,
+                "track_name": config["name"],
+                "raw_track_label": str(raw_label),
+                "progress_percentage": percentage,
+                "observed_projects": projects,
+                "scraped_at": now,
+                "updated_at": now,
+            }
+            try:
+                self.supabase.from_("student_extra_track_progress").upsert(
+                    row, on_conflict="student_id,track_slug"
+                ).execute()
+                saved += 1
+                print(
+                    f"[EXTRA TRACK] Recorded {config['name']} for "
+                    f"{student_data.get('name')}: {percentage}% "
+                    f"({len(projects)} observed projects)"
+                )
+            except Exception as exc:
+                # One broken optional track row must not interrupt this student's
+                # remaining tracks or the rest of the scraper run.
+                print(
+                    f"[EXTRA TRACK] ERROR saving {config['name']} for "
+                    f"{student_data.get('name')}; skipping this entry: {exc}"
+                )
+        return saved
+
     def _get_student_program_map(self):
         """Get mapping of student_id to program_id"""
         try:
@@ -1240,18 +1362,10 @@ class StudentDataProcessor:
                         print(f"Warning: No program-relevant seasons found for {username} in season_progress: {season_progress}")
                     else:
                         def parse_progress(progress_str):
-                            try:
-                                if isinstance(progress_str, str):
-                                    if progress_str == 'Unknown':
-                                        return 0.0
-                                    if progress_str.endswith('%'):
-                                        return float(progress_str[:-1])
-                                    return float(progress_str)
-                                return float(progress_str)
-                            except (ValueError, TypeError):
-                                # Unparseable -- treat as not-yet-complete rather
-                                # than silently skipping the season.
-                                return 0.0
+                            parsed = parse_qwasar_progress(progress_str)
+                            # Preserve the existing current-season fallback for
+                            # Unknown/unparseable primary-season values.
+                            return parsed if parsed is not None else 0.0
 
                         # Progress by DB season name, from whatever Qwasar
                         # reported for this student.
@@ -1352,11 +1466,17 @@ class StudentDataProcessor:
             
             # Get seasons for this student's specific program
             program_seasons = self.seasons_by_program.get(student_program_id, {})
+
+            # Record supported optional tracks separately, before primary
+            # programme filtering. These never enter student_season_progress.
+            self._capture_extra_track_progress(
+                student_data, student_id, student_program_id, program_seasons
+            )
             if not program_seasons:
                 print(f"Warning: No seasons found for program {student_program_id}")
                 continue
-            
-            # Process season progress data
+
+            # Process primary-programme season progress only.
             season_progress = student_data.get("season_progress", {})
             for season_name, progress_data in season_progress.items():
                 mapped_season_name = map_season_name_to_db(season_name)
@@ -1370,22 +1490,13 @@ class StudentDataProcessor:
                     print(f"Skipping season '{mapped_season_name}' - not found in program {student_program_id} for student {username}")
                     continue
                 
-                # Handle progress_data - could be string percentage or dict
-                if isinstance(progress_data, str):
-                    # Convert percentage string like "75%" to float
-                    try:
-                        if progress_data == 'Unknown':
-                            completion_percentage = 0
-                        elif progress_data.endswith('%'):
-                            completion_percentage = float(progress_data[:-1])
-                        else:
-                            completion_percentage = float(progress_data)
-                    except (ValueError, TypeError):
-                        completion_percentage = 0
-                elif isinstance(progress_data, dict):
-                    completion_percentage = progress_data.get("progress_percentage", 0)
-                else:
-                    completion_percentage = 0
+                completion_percentage = parse_qwasar_progress(progress_data)
+                if completion_percentage is None:
+                    print(
+                        f"Unreadable primary season progress for {username}: "
+                        f"{season_name}={progress_data!r}; retaining the existing 0% fallback"
+                    )
+                    completion_percentage = 0.0
                 
                 # Create progress record
                 progress_record = {
