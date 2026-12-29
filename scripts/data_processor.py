@@ -5,6 +5,7 @@ Run with: python data_processor.py [--scrape] [--students] [--projects] [--progr
 """
 
 import argparse
+from pathlib import Path
 import sys
 import os
 import json
@@ -13,7 +14,7 @@ import time
 import re
 from datetime import datetime, timedelta
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 # Import our utilities
 from utils import (
@@ -229,6 +230,44 @@ class QwasarScraper:
             traceback.print_exc()
             return []
     
+    def get_program_student_usernames(self, program_id, expected_count):
+        """Fetch and strictly validate active usernames for one programme."""
+        response = (
+            self.supabase.from_("students")
+            .select("id, username")
+            .eq("program_id", program_id)
+            .eq("account_status", "Active")
+            .execute()
+        )
+
+        rows = response.data or []
+        if len(rows) != expected_count:
+            raise RuntimeError(
+                f"Expected {expected_count} active programme students; found {len(rows)}."
+            )
+
+        missing = [
+            row.get("id")
+            for row in rows
+            if not isinstance(row.get("username"), str)
+            or not row["username"].strip()
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} active programme student(s) have no Qwasar username: "
+                + ", ".join(str(student_id) for student_id in missing)
+            )
+
+        usernames = [row["username"].strip() for row in rows]
+        normalized = [username.casefold() for username in usernames]
+        if len(set(normalized)) != expected_count:
+            raise RuntimeError("Duplicate Qwasar usernames found in the programme roster.")
+
+        safe_print(
+            f"[OK] Validated {len(usernames)} unique active programme usernames."
+        )
+        return usernames
+
     def extract_qwasar_project_observations(self, html_content, username):
         """
         Extract structured project identities from a Qwasar student profile.
@@ -580,6 +619,253 @@ class QwasarScraper:
         
         return season_data
     
+    def verify_project_solution_observations(
+        self, scraped_data, approved_identities, student_programs
+    ):
+        """Verify approved project observations against authenticated solution pages."""
+        print_step("SOLUTION VERIFICATION", "Checking approved project solution pages")
+
+        if not isinstance(scraped_data, list):
+            raise ValueError("Scraped student data must be a list.")
+        if not isinstance(student_programs, dict):
+            raise ValueError("SIS student programme identities must be a dictionary.")
+
+        approved_identities = set(approved_identities)
+        cache = {}
+        pending = []
+
+        for student_data in scraped_data:
+            if not isinstance(student_data, dict):
+                continue
+
+            username = student_data.get("name")
+            observations = student_data.get("qwasar_project_observations")
+            if not isinstance(username, str) or not isinstance(observations, list):
+                continue
+
+            program_id = student_programs.get(username)
+            for observation in observations:
+                if not isinstance(observation, dict):
+                    continue
+
+                observation["solution_verification_status"] = "UNVERIFIED"
+                observation["solution_verification_evidence"] = []
+                observation.pop("solution_verification_error", None)
+
+                identity = (
+                    program_id,
+                    observation.get("track_slug"),
+                    observation.get("project_slug"),
+                )
+                if (
+                    program_id
+                    and identity in approved_identities
+                    and observation.get("completion_status") == "COMPLETED"
+                ):
+                    pending.append((username, observation))
+
+        if not pending:
+            safe_print("[INFO] No completed observations matched an approved SIS programme mapping.")
+            return scraped_data
+
+        if not self.login():
+            raise RuntimeError("Qwasar login failed; solution verification aborted.")
+
+        verified_count = 0
+        rejected_count = 0
+
+        for username, observation in pending:
+            track_user_id = observation.get("track_user_id")
+            project_url = observation.get("project_url")
+            track_slug = observation.get("track_slug")
+            project_slug = observation.get("project_slug")
+
+            valid_identity = all(
+                isinstance(value, str) and value.strip()
+                for value in (track_user_id, project_url, track_slug, project_slug)
+            )
+            if not valid_identity:
+                observation["solution_verification_error"] = (
+                    "Missing or invalid project identity or URL."
+                )
+                rejected_count += 1
+                continue
+
+            cache_key = (track_user_id, project_url)
+            if cache_key not in cache:
+                result = {"status": "UNVERIFIED", "evidence": []}
+                try:
+                    requested = urljoin(QWASAR_BASE_URL + "/", project_url)
+                    requested_parts = urlparse(requested)
+                    expected_parts = urlparse(QWASAR_BASE_URL)
+                    requested_match = QWASAR_PROJECT_LINK_PATTERN.fullmatch(
+                        requested_parts.path
+                    )
+
+                    if (
+                        requested_parts.scheme != "https"
+                        or requested_parts.netloc != expected_parts.netloc
+                        or requested_parts.username is not None
+                        or requested_parts.password is not None
+                        or not requested_match
+                    ):
+                        raise ValueError("Observed project URL is invalid.")
+
+                    requested_track, requested_user, requested_project = requested_match.groups()
+                    normalize_slug = lambda value: value.replace("_", "-").casefold()
+
+                    if requested_user != track_user_id:
+                        raise ValueError("Observed track-user identity mismatch.")
+                    if requested_track != track_slug:
+                        raise ValueError("Observed track identity mismatch.")
+                    if normalize_slug(requested_project) != normalize_slug(project_slug):
+                        raise ValueError("Observed project identity mismatch.")
+
+                    # Follow redirects manually so an external host is never
+                    # contacted before its destination has been validated.
+                    response_url = requested
+                    for redirect_count in range(6):
+                        response = requests.get(
+                            response_url,
+                            cookies=self.get_session_cookies(),
+                            timeout=30,
+                            allow_redirects=False,
+                        )
+                        response.raise_for_status()
+
+                        if response.status_code not in (301, 302, 303, 307, 308):
+                            break
+
+                        if redirect_count == 5:
+                            raise ValueError("Too many solution page redirects.")
+
+                        location = response.headers.get("Location")
+                        if not location:
+                            raise ValueError("Solution page redirect has no Location.")
+
+                        redirect_url = urljoin(response_url, location)
+                        redirect_parts = urlparse(redirect_url)
+                        if (
+                            redirect_parts.scheme != "https"
+                            or redirect_parts.netloc != expected_parts.netloc
+                            or redirect_parts.username is not None
+                            or redirect_parts.password is not None
+                        ):
+                            raise ValueError(
+                                "Solution page redirect destination is not trusted."
+                            )
+
+                        response_url = redirect_url
+                    else:
+                        raise ValueError("Too many solution page redirects.")
+
+                    final_parts = urlparse(response.url)
+                    final_match = re.fullmatch(
+                        r"/tracks/([^/]+)/track_users/([^/]+)/projects/([^/]+)/project_solutions/?",
+                        final_parts.path,
+                    )
+                    if (
+                        final_parts.scheme != "https"
+                        or final_parts.netloc != expected_parts.netloc
+                        or not final_match
+                    ):
+                        raise ValueError("Unexpected project solution redirect.")
+
+                    final_track, final_user, final_project = final_match.groups()
+                    if final_user != track_user_id:
+                        raise ValueError("Solution page belongs to another track user.")
+                    if not (
+                        final_track == track_slug
+                        or final_track.startswith(track_slug + "-")
+                    ):
+                        raise ValueError("Canonical solution track does not match observation.")
+                    if normalize_slug(final_project) != normalize_slug(project_slug):
+                        raise ValueError("Solution page project identity mismatch.")
+
+                    soup = BeautifulSoup(response.text, "html.parser")
+                    if soup.find("input", attrs={"type": "password"}) is not None:
+                        raise ValueError("Solution page returned a login form.")
+                    if any(
+                        any(
+                            token in (form.get("action") or "").casefold()
+                            for token in ("login", "sign_in", "signin")
+                        )
+                        for form in soup.find_all("form")
+                    ):
+                        raise ValueError("Solution page returned a login form.")
+
+                    solution_containers = []
+                    for container in soup.find_all(
+                        "div",
+                        class_=lambda classes: (
+                            classes and "container" in classes and "mb-8" in classes
+                        ),
+                    ):
+                        heading = container.find(
+                            lambda tag: (
+                                tag.name in ("h2", "h3", "h4")
+                                and "solution" in tag.get_text(" ", strip=True).casefold()
+                            )
+                        )
+                        if heading:
+                            solution_containers.append(container)
+
+                    if not solution_containers:
+                        raise ValueError("No independently identifiable solutions found.")
+
+                    evidence = []
+                    for index, container in enumerate(solution_containers):
+                        statuses = []
+                        for heading in container.find_all("h4"):
+                            match = re.fullmatch(
+                                r"Project\s+Status\s*:\s*(approved|started|in progress|rejected)",
+                                heading.get_text(" ", strip=True),
+                                flags=re.IGNORECASE,
+                            )
+                            if match:
+                                statuses.append(match.group(1).casefold())
+
+                        if len(statuses) != 1:
+                            raise ValueError(
+                                f"Solution {index} has missing or ambiguous status."
+                            )
+
+                        evidence.append({
+                            "solution_index": index,
+                            "status": statuses[0],
+                        })
+
+                    result = {
+                        "status": (
+                            "VERIFIED_APPROVED"
+                            if any(item["status"] == "approved" for item in evidence)
+                            else "VERIFIED_NOT_APPROVED"
+                        ),
+                        "evidence": evidence,
+                    }
+
+                except Exception as exc:
+                    result["error"] = str(exc)
+
+                cache[cache_key] = result
+
+            result = cache[cache_key]
+            observation["solution_verification_status"] = result["status"]
+            observation["solution_verification_evidence"] = result["evidence"]
+            if result.get("error"):
+                observation["solution_verification_error"] = result["error"]
+
+            if result["status"] == "VERIFIED_APPROVED":
+                verified_count += 1
+            else:
+                rejected_count += 1
+
+        safe_print(
+            f"[INFO] Solution verification: {verified_count} approved; "
+            f"{rejected_count} not verified."
+        )
+        return scraped_data
+
     def scrape_student_data(self, limit=None, include_inactive=False):
         """Scrape student data from the platform"""
         print_step("SCRAPING", "Extracting student data from Qwasar platform")
@@ -663,6 +949,168 @@ class QwasarScraper:
                 return existing_data
             else:
                 raise Exception(f"Scraping failed and no existing data available: {e}")
+
+
+    def scrape_program_student_data(self, program_id, expected_count):
+        """Scrape every active student in one programme or fail without partial results."""
+        print_step("TARGETED REFRESH", "Refreshing programme-scoped Qwasar profiles")
+
+        if not self.login():
+            raise RuntimeError("Qwasar login failed; targeted refresh aborted.")
+
+        usernames = self.get_program_student_usernames(program_id, expected_count)
+        scraped_data = []
+        base_url = f"{QWASAR_BASE_URL}/users/"
+
+        for index, username in enumerate(usernames, 1):
+            safe_print(f"[INFO] Fetching profile {index}/{expected_count}: {username}")
+            url = base_url + username
+            response = requests.get(
+                url,
+                cookies=self.get_session_cookies(),
+                timeout=30,
+            )
+            response.raise_for_status()
+
+            expected_url = f"{QWASAR_BASE_URL}/users/{username}"
+            actual_url = response.url.split("?", 1)[0].rstrip("/")
+            if actual_url != expected_url:
+                raise RuntimeError(
+                    f"Unexpected profile redirect for {username}: {response.url}"
+                )
+
+            profile_soup = BeautifulSoup(response.text, "html.parser")
+            has_password_field = profile_soup.find("input", attrs={"type": "password"}) is not None
+            has_login_form = any(
+                any(token in (form.get("action") or "").casefold()
+                    for token in ("login", "sign_in", "signin"))
+                for form in profile_soup.find_all("form")
+            )
+            if "login" in actual_url.casefold() or has_password_field or has_login_form:
+                raise RuntimeError(
+                    f"Profile {username} returned a login page; refresh aborted."
+                )
+
+            student_data = self.extract_student_data(response.text, username)
+            if not isinstance(student_data, dict):
+                raise RuntimeError(f"Profile extraction returned invalid data for {username}.")
+
+            student_data["name"] = username
+            scraped_data.append(student_data)
+            time.sleep(0.5)
+
+        returned = [item.get("name") for item in scraped_data]
+        if len(scraped_data) != expected_count or set(returned) != set(usernames):
+            raise RuntimeError(
+                "Targeted refresh did not produce exactly one record per roster username."
+            )
+
+        safe_print(
+            f"[OK] Successfully refreshed all {len(scraped_data)} programme profiles."
+        )
+        return scraped_data
+
+
+    def merge_program_student_data(self, refreshed_data, expected_count, json_path):
+        """Atomically replace one programme's records while preserving all others."""
+        import tempfile
+
+        target = Path(json_path)
+        if not target.is_file():
+            raise FileNotFoundError(f"Existing scraped data file not found: {target}")
+
+        if not isinstance(refreshed_data, list) or len(refreshed_data) != expected_count:
+            raise RuntimeError(
+                f"Expected exactly {expected_count} refreshed records."
+            )
+
+        refreshed_names = [row.get("name") for row in refreshed_data]
+        if any(not isinstance(name, str) or not name.strip() for name in refreshed_names):
+            raise RuntimeError("Refreshed records contain missing or invalid usernames.")
+
+        normalized_names = [name.strip().casefold() for name in refreshed_names]
+        if len(set(normalized_names)) != expected_count:
+            raise RuntimeError("Refreshed records contain duplicate usernames.")
+
+        with target.open("r", encoding="utf-8") as handle:
+            existing_data = json.load(handle)
+
+        if not isinstance(existing_data, list):
+            raise RuntimeError("Existing student grades JSON must be a list.")
+
+        metadata = []
+        existing_students = []
+        for index, row in enumerate(existing_data):
+            if not isinstance(row, dict):
+                raise RuntimeError(f"Unexpected non-object entry at JSON index {index}.")
+            if "name" in row:
+                if not isinstance(row["name"], str) or not row["name"].strip():
+                    raise RuntimeError(f"Invalid student name at JSON index {index}.")
+                existing_students.append(row)
+            elif "last_modified" in row:
+                metadata.append(row)
+            else:
+                raise RuntimeError(f"Unrecognised JSON entry at index {index}; refusing merge.")
+
+        if len(metadata) != 1:
+            raise RuntimeError(
+                f"Expected exactly one metadata record; found {len(metadata)}."
+            )
+
+        refreshed_lookup = {
+            name.strip().casefold(): row
+            for name, row in zip(refreshed_names, refreshed_data)
+        }
+        existing_names = [
+            row["name"].strip().casefold()
+            for row in existing_students
+            if isinstance(row.get("name"), str)
+        ]
+        if len(existing_names) != len(existing_students):
+            raise RuntimeError("Existing data contains an invalid student name.")
+        if len(set(existing_names)) != len(existing_names):
+            raise RuntimeError("Existing data contains duplicate student usernames.")
+
+        preserved = [
+            row for row in existing_students
+            if row["name"].strip().casefold() not in refreshed_lookup
+        ]
+        merged_students = preserved + refreshed_data
+        merged_metadata = dict(metadata[0])
+        merged_metadata["last_modified"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        merged_metadata["total_students"] = len(merged_students)
+        merged_data = merged_students + [merged_metadata]
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                json.dump(merged_data, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            os.replace(temp_path, target)
+        except Exception:
+            if temp_path and temp_path.exists():
+                temp_path.unlink()
+            raise
+
+        safe_print(
+            f"[OK] Merged {expected_count} refreshed programme records; "
+            f"preserved {len(preserved)} other student records. "
+            f"Total: {len(merged_students)}."
+        )
+        return merged_data
+
 
 class StudentDataProcessor:
     """Handles student data updates including extra data and season progress"""
@@ -1068,7 +1516,7 @@ class ProjectCompletionProcessor:
         "approval_status",
     )
 
-    VALID_STATUSES = {"COMPLETED", "IN_PROGRESS"}
+    VALID_STATUSES = {"COMPLETED"}
 
     def __init__(self, supabase_client, registry_path=None):
         self.supabase = supabase_client
@@ -1179,7 +1627,7 @@ class ProjectCompletionProcessor:
         response = self.supabase.from_(table).select(columns).execute()
         return self._response_rows(response, table)
 
-    def update_project_completion(self, scraped_data):
+    def update_project_completion(self, scraped_data, dry_run=False):
         """Apply approved Qwasar observations without weakening existing credit."""
         print_step(
             "PROJECT COMPLETION",
@@ -1251,6 +1699,9 @@ class ProjectCompletionProcessor:
                 track_slug = observation.get("track_slug")
                 project_slug = observation.get("project_slug")
                 status = observation.get("completion_status")
+
+                if observation.get("solution_verification_status") != "VERIFIED_APPROVED":
+                    continue
 
                 if not all(
                     isinstance(value, str) and value.strip()
@@ -1355,6 +1806,11 @@ class ProjectCompletionProcessor:
             for (student_id, project_id), status in sorted(eligible.items())
         ]
 
+        if dry_run:
+            safe_print(f"[DRY RUN] {len(records_for_rpc)} validated records; no database changes made.")
+            safe_print(json.dumps(records_for_rpc, indent=2, ensure_ascii=False))
+            return True
+
         try:
             response = self.supabase.rpc(
                 "apply_qwasar_project_completion_batch",
@@ -1384,22 +1840,61 @@ def main():
     parser.add_argument('--scrape', action='store_true', help='Scrape new data from Qwasar')
     parser.add_argument('--students', action='store_true', help='Update student extra data')
     parser.add_argument('--projects', action='store_true', help='Update project completion data')
+    parser.add_argument('--dry-run', action='store_true', help='Preview project completion updates without writing (requires --projects)')
     parser.add_argument('--progress', action='store_true', help='Update season progress data')
     parser.add_argument('--cleanup', action='store_true', help='Clean up incorrect cross-program season progress records')
     parser.add_argument('--all', action='store_true', help='Run all operations')
     parser.add_argument('--limit', type=int, help='Limit number of students to scrape (for testing)')
     parser.add_argument('--include-inactive', action='store_true', help='Include inactive students in scraping')
+    parser.add_argument('--refresh-ai-ml', action='store_true', help='Refresh only the 61 active AI/ML profiles and safely merge them into student_grades.json')
     
     args = parser.parse_args()
+
+    if args.refresh_ai_ml and any([
+        args.scrape, args.students, args.projects, args.dry_run,
+        args.progress, args.cleanup, args.all,
+        args.limit is not None, args.include_inactive,
+    ]):
+        parser.error('--refresh-ai-ml cannot be combined with other processing options')
+
+    if args.dry_run and (
+        not args.projects
+        or args.all
+        or args.scrape
+        or args.students
+        or args.progress
+        or args.cleanup
+        or args.limit is not None
+        or args.include_inactive
+    ):
+        parser.error('--dry-run may only be combined with --projects')
     
     # If no specific flags are provided, show help
-    if not any([args.scrape, args.students, args.projects, args.progress, args.cleanup, args.all]):
+    if not any([
+        args.scrape, args.students, args.projects, args.progress,
+        args.cleanup, args.all, args.refresh_ai_ml,
+    ]):
         parser.print_help()
         return
     
     try:
         # Get Supabase client (use service role to bypass RLS)
         supabase = get_supabase_client(service_role=True)
+
+        if args.refresh_ai_ml:
+            program_id = "bd715dd5-dc5a-414a-98f9-660274fd60e0"
+            expected_count = 61
+            scraper = QwasarScraper(supabase_client=supabase)
+            refreshed_data = scraper.scrape_program_student_data(
+                program_id, expected_count
+            )
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            json_path = os.path.join(script_dir, '..', 'public', 'student_grades.json')
+            scraper.merge_program_student_data(
+                refreshed_data, expected_count, json_path
+            )
+            print_step("COMPLETED", "AI/ML targeted refresh completed; SIS completion rows were not changed")
+            return
         
         # Load or scrape data
         if args.scrape or args.all:
@@ -1428,10 +1923,36 @@ def main():
             student_processor = StudentDataProcessor(supabase)
             student_processor.update_student_extra_data(scraped_data)
         
-        # Process project completion
+        # Verify solution pages before any project-completion processing.
         if args.projects or args.all:
             project_processor = ProjectCompletionProcessor(supabase)
-            project_processor.update_project_completion(scraped_data)
+
+            sis_students = project_processor._fetch_rows(
+                "students",
+                "username, program_id",
+            )
+            student_programs = {}
+            for student in sis_students:
+                username = student.get("username")
+                program_id = student.get("program_id")
+                if not username:
+                    continue
+                if username in student_programs:
+                    raise RuntimeError(
+                        f"Duplicate SIS student username: {username}"
+                    )
+                student_programs[username] = program_id
+
+            verifier = QwasarScraper(supabase_client=supabase)
+            scraped_data = verifier.verify_project_solution_observations(
+                scraped_data,
+                set(project_processor.mappings.keys()),
+                student_programs,
+            )
+            project_processor.update_project_completion(
+                scraped_data,
+                dry_run=args.dry_run,
+            )
         
         # Process season progress
         if args.progress or args.all:

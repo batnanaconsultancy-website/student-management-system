@@ -18,6 +18,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -41,44 +42,6 @@ REQUEST_DELAY_SECONDS = 1
 OUTPUT_PATH = ROOT / "qwasar_programme_track_comparison.json"
 
 PROFILE_BASE_URL = "https://upskill.us.qwasar.io/users"
-
-
-def load_programme_names():
-    """Derive programme IDs and names from the existing SIS catalogue report."""
-
-    catalogue_path = ROOT / "sis_project_catalogue_diagnostic.json"
-
-    if not catalogue_path.exists():
-        raise FileNotFoundError(
-            f"Missing existing catalogue diagnostic: {catalogue_path}"
-        )
-
-    data = json.loads(catalogue_path.read_text(encoding="utf-8"))
-
-    projects = data.get("projects", data if isinstance(data, list) else [])
-
-    programme_names = {}
-
-    for project in projects:
-        program_id = project.get("program_id")
-        program_name = project.get("program_name")
-
-        if program_id and program_name:
-            existing = programme_names.get(program_id)
-
-            if existing and existing != program_name:
-                raise ValueError(
-                    f"Conflicting programme names for ID {program_id}"
-                )
-
-            programme_names[program_id] = program_name
-
-    if not programme_names:
-        raise RuntimeError(
-            "Could not derive programme IDs from the SIS catalogue report."
-        )
-
-    return programme_names
 
 
 def extract_profile_tracks(html):
@@ -115,7 +78,7 @@ def extract_profile_tracks(html):
 
 def fetch_students_read_only():
     """Fetch student identities through a read-only request executed on the VPS."""
-    remote_python = """
+    remote_python = r"""
 import json
 from pathlib import Path
 from urllib.parse import urlparse
@@ -132,32 +95,121 @@ for line in Path("/opt/supabase/docker/.env").read_text().splitlines():
 parsed = urlparse(values["API_EXTERNAL_URL"].rstrip("/"))
 base_url = f"{parsed.scheme}://{parsed.netloc}"
 service_key = values["SERVICE_ROLE_KEY"]
+import re
 
-response = requests.get(
-    f"{base_url}/rest/v1/students",
-    headers={
-        "apikey": service_key,
-        "Authorization": f"Bearer {service_key}",
-        "Accept": "application/json",
-        "Range-Unit": "items",
-    },
-    params={
-        "select": "id,username,program_id,cohort_id",
-        "order": "username.asc",
-    },
-    timeout=30,
+page_size = 500
+
+def fetch_all_rows(table, select, order):
+    rows = []
+    offset = 0
+    expected_total = None
+
+    while expected_total is None or offset < expected_total:
+        response = requests.get(
+            f"{base_url}/rest/v1/{table}",
+            headers={
+                "apikey": service_key,
+                "Authorization": f"Bearer {service_key}",
+                "Accept": "application/json",
+                "Range-Unit": "items",
+                "Range": f"{offset}-{offset + page_size - 1}",
+                "Prefer": "count=exact",
+            },
+            params={"select": select, "order": order},
+            timeout=30,
+        )
+        response.raise_for_status()
+        page = response.json()
+
+        if not isinstance(page, list):
+            raise RuntimeError(
+                f"Supabase returned an unexpected {table} response"
+            )
+
+        content_range = response.headers.get("Content-Range", "")
+        match = re.fullmatch(r"(\d+)-(\d+)/(\d+|\*)", content_range)
+        empty_match = re.fullmatch(r"\*/(\d+)", content_range)
+
+        if match:
+            page_start, page_end = int(match.group(1)), int(match.group(2))
+            total_text = match.group(3)
+            if total_text == "*":
+                raise RuntimeError(
+                    f"Supabase did not provide an exact row count for {table}"
+                )
+            total = int(total_text)
+
+            if page_start != offset or page_end - page_start + 1 != len(page):
+                raise RuntimeError(
+                    f"Supabase returned an inconsistent page range for {table}: "
+                    f"{content_range}, received {len(page)} rows"
+                )
+        elif empty_match and offset == 0 and not page:
+            total = int(empty_match.group(1))
+            if total != 0:
+                raise RuntimeError(
+                    f"Supabase returned an empty first page for non-empty {table}"
+                )
+        else:
+            raise RuntimeError(
+                f"Supabase returned a missing or invalid Content-Range "
+                f"for {table}: {content_range!r}"
+            )
+
+        if expected_total is None:
+            expected_total = total
+        elif total != expected_total:
+            raise RuntimeError(
+                f"Supabase row count changed while fetching {table}: "
+                f"expected {expected_total}, now reports {total}"
+            )
+
+        if offset + len(page) > expected_total:
+            raise RuntimeError(
+                f"Supabase returned more rows than its reported total for {table}"
+            )
+
+        rows.extend(page)
+        offset += len(page)
+
+        if offset < expected_total and not page:
+            raise RuntimeError(
+                f"Supabase pagination stopped early for {table}: "
+                f"retrieved {offset} of {expected_total} rows"
+            )
+
+    if len(rows) != expected_total:
+        raise RuntimeError(
+            f"Incomplete {table} retrieval: got {len(rows)} "
+            f"of {expected_total} rows"
+        )
+
+    return rows
+
+records = fetch_all_rows(
+    "students",
+    "id,username,program_id,cohort_id",
+    "username.asc",
 )
-response.raise_for_status()
-records = response.json()
-if not isinstance(records, list):
-    raise RuntimeError("Supabase returned an unexpected response")
-print(json.dumps(records))
+programmes = fetch_all_rows(
+    "programs",
+    "id,name",
+    "name.asc",
+)
+
+print(json.dumps({"students": records, "programmes": programmes}))
 """
 
     remote_command = "python3 -c " + shlex.quote(remote_python)
 
+    ssh_target = os.getenv("SIS_SSH_TARGET", "root@31.97.34.52").strip()
+    if not ssh_target or ssh_target.startswith("-") or any(
+        character.isspace() for character in ssh_target
+    ):
+        raise RuntimeError("SIS_SSH_TARGET must be a valid user@host target.")
+
     result = subprocess.run(
-        ["ssh", "root@31.97.34.52", remote_command],
+        ["ssh", ssh_target, remote_command],
         check=False,
         capture_output=True,
         text=True,
@@ -172,7 +224,13 @@ print(json.dumps(records))
         )
 
     try:
-        students = json.loads(result.stdout)
+        payload = json.loads(result.stdout)
+        students = payload["students"]
+        programme_names = {
+            row["id"]: row["name"]
+            for row in payload["programmes"]
+            if row.get("id") and row.get("name")
+        }
     except json.JSONDecodeError as exc:
         raise RuntimeError(
             "The VPS returned output that was not valid student JSON. "
@@ -183,7 +241,9 @@ print(json.dumps(records))
     if not isinstance(students, list):
         raise RuntimeError("The VPS student response was not a JSON list.")
 
-    return students
+    if not programme_names:
+        raise RuntimeError("No SIS programmes were returned.")
+    return students, programme_names
 
 
 def main():
@@ -193,12 +253,9 @@ def main():
     print(f"Sample size per programme: {SAMPLE_SIZE_PER_PROGRAMME}")
     print()
 
-    # Derive programme names from the existing catalogue diagnostic.
-    programme_names = load_programme_names()
+    print("Fetching SIS students and programme names through read-only VPS SSH...")
 
-    print("Fetching SIS student identities through read-only VPS SSH...")
-
-    students = fetch_students_read_only()
+    students, programme_names = fetch_students_read_only()
 
     print(f"SIS student records retrieved: {len(students)}")
 
@@ -245,8 +302,8 @@ def main():
 
     if not selected:
         raise RuntimeError(
-            "No students could be selected. Check programme IDs "
-            "in the catalogue diagnostic."
+            "No students could be selected. Check SIS programme IDs "
+            "and student programme assignments."
         )
 
     # Reuse the existing Qwasar authentication implementation.
@@ -307,6 +364,37 @@ def main():
             )
 
             profile_response.raise_for_status()
+
+            final_url = urlparse(profile_response.url)
+            expected_path = f"/users/{username}".rstrip("/")
+            if (
+                final_url.scheme != "https"
+                or final_url.hostname != "upskill.us.qwasar.io"
+                or final_url.path.rstrip("/") != expected_path
+            ):
+                raise RuntimeError(
+                    "Qwasar profile request redirected away from the "
+                    "expected student profile."
+                )
+
+            profile_soup = BeautifulSoup(
+                profile_response.text,
+                "html.parser",
+            )
+            if profile_soup.find("input", {"type": re.compile(
+                r"^password$", re.IGNORECASE
+            )}) or any(
+                re.search(
+                    r"login|sign[_-]?in",
+                    form.get("action", ""),
+                    re.IGNORECASE,
+                )
+                for form in profile_soup.find_all("form")
+            ):
+                raise RuntimeError(
+                    "Qwasar returned a login page instead of the "
+                    "student profile."
+                )
 
             tracks = extract_profile_tracks(profile_response.text)
 
