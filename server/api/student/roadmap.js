@@ -2,6 +2,30 @@ import { serverSupabaseClient } from '#supabase/server'
 import { resolveStudentViewContext } from '~/server/utils/studentView'
 import { isSeasonCompleted } from '~/server/utils/seasonCompletion'
 
+const SOFTWARE_ENGINEERING_PROGRAM_ID = '07bc935a-c743-4cab-b10c-a1d231eaf3e2'
+const SOFTWARE_ENGINEERING_SEASON_02_ID = '24bd0610-96bf-4ce9-8eb4-d8289d51a51b'
+const SOFTWARE_ENGINEERING_SEASON_02_PROJECT_NAMES = new Set([
+  'My Allocine Se',
+  'My Bc',
+  'My Bsq',
+  'My Css Is Easy I Se',
+  'My Curl',
+  'My Hamming Dna Se',
+  'My Levenshtein Se',
+  'My Libasm',
+  'My Malloc',
+  'My Mouse',
+  'My Roman Numerals Converter Se',
+  'My Sqlite Se',
+  'My Zsh',
+  'Ruby Quest01 Se',
+  'Ruby Quest02 Se',
+  'Ruby Quest03 Se',
+  'Ruby Quest04 Se',
+  'Ruby Quest05 Se',
+  'Ruby Quest06 Se',
+])
+
 export default defineEventHandler(async (event) => {
   try {
     const authenticatedClient = await serverSupabaseClient(event)
@@ -97,7 +121,20 @@ export default defineEventHandler(async (event) => {
       )
 
       const seasonProjects = (projectsData || [])
-        .filter((project) => project.season_id === season.season_id)
+        .filter((project) => {
+          if (project.season_id !== season.season_id) return false
+
+          // Season 02 SE is the primary roadmap track. Fullstack remains
+          // visible separately under Extra Tracks.
+          if (
+            studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
+            season.season_id === SOFTWARE_ENGINEERING_SEASON_02_ID
+          ) {
+            return SOFTWARE_ENGINEERING_SEASON_02_PROJECT_NAMES.has(project.name)
+          }
+
+          return true
+        })
         .map((project) => ({
           ...project,
           is_completed: completedProjectIds.has(project.id),

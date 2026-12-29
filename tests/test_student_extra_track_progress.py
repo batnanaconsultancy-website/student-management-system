@@ -1,5 +1,6 @@
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -105,6 +106,134 @@ class TestExtraTrackProgress(unittest.TestCase):
         )
         self.assertIn(("student-1", "season-01-arc-02"), self.client.rows)
         self.assertEqual(len(self.client.rows), 1)
+
+    def test_fullstack_is_recorded_as_an_se_extra_track(self):
+        student = {
+            "name": "student-one",
+            "season_progress": {"Season 02 Fullstack": "76%"},
+            "qwasar_project_observations": [{
+                "track_slug": "season-02-fullstack",
+                "project_slug": "js-quest01-fs",
+                "project_name": "Js Quest01 Fs",
+                "completion_status": "IN_PROGRESS",
+            }],
+        }
+        self.processor._capture_extra_track_progress(
+            student, "student-1", "07bc935a-c743-4cab-b10c-a1d231eaf3e2", {}
+        )
+        row = self.client.rows[("student-1", "season-02-fullstack")]
+        self.assertEqual(row["progress_percentage"], 76.0)
+        self.assertEqual(row["observed_projects"][0]["project_slug"], "js-quest01-fs")
+
+    def _infer_season_02_current_season(self, season_02_progress):
+        program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
+        seasons = [
+            {"id": "preseason-id", "name": "Preseason", "order": 1},
+            {"id": "arc01-id", "name": "Season 01 Arc 01", "order": 2},
+            {"id": "arc02-id", "name": "Season 01 Arc 02", "order": 3},
+            {"id": "season02-id", "name": "Season 02", "order": 4},
+            {"id": "season03-id", "name": "Season 03", "order": 5},
+        ]
+        self.processor.student_id_map = {"student-one": "student-1"}
+        self.processor.student_program_map = {"student-1": program_id}
+        self.processor.seasons_by_program = {
+            program_id: {season["name"]: season["id"] for season in seasons}
+        }
+        self.processor.ordered_seasons_by_program = {program_id: seasons}
+        progress = {
+            "Preseason": "100%",
+            "Season 01 Arc 01": "100%",
+            "Season 01 Arc 02": "100%",
+            **season_02_progress,
+        }
+        updates = []
+        with patch(
+            "data_processor.safe_update",
+            side_effect=lambda client, table, rows: updates.extend(rows),
+        ):
+            self.processor.update_student_extra_data([{
+                "name": "student-one",
+                "season_progress": progress,
+            }])
+        return updates[0]["current_season_id"]
+
+    def test_any_chosen_season_02_track_at_75_percent_advances_to_season_03(self):
+        self.assertEqual(self._infer_season_02_current_season({
+            "Season 02 Software Engineer": "40%",
+            "Season 02 Fullstack": "75%",
+        }), "season03-id")
+
+    def test_student_below_75_percent_on_all_chosen_tracks_remains_in_season_02(self):
+        self.assertEqual(self._infer_season_02_current_season({
+            "Season 02 Software Engineer": "70%",
+            "Season 02 Fullstack": "74%",
+        }), "season02-id")
+
+    def test_primary_track_at_75_percent_advances_even_if_extra_track_is_incomplete(self):
+        self.assertEqual(self._infer_season_02_current_season({
+            "Season 02 Software Engineer": "75%",
+            "Season 02 Fullstack": "0%",
+        }), "season03-id")
+
+    def test_fullstack_alone_can_qualify_for_season_03(self):
+        self.assertEqual(
+            self._infer_season_02_current_season({"Season 02 Fullstack": "75%"}),
+            "season03-id",
+        )
+
+    def test_unknown_season_02_label_cannot_qualify_for_season_03(self):
+        self.assertEqual(
+            self._infer_season_02_current_season({"Season 02 Unrecognized Track": "100%"}),
+            "season02-id",
+        )
+
+    def test_season_01_arc_02_progress_cannot_qualify_as_season_02(self):
+        self.assertEqual(self._infer_season_02_current_season({
+            "Season 01 Arc 02": "100%",
+            "Season 02 Software Engineer": "40%",
+        }), "season02-id")
+
+    def test_ai_engineering_extra_track_can_qualify_se_students(self):
+        self.assertEqual(
+            self._infer_season_02_current_season({"Season 2 Ai Engineering": "75%"}),
+            "season03-id",
+        )
+
+    def test_unknown_season_02_label_is_reported_and_excluded_from_primary_progress(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
+        self.processor.student_id_map = {"student-one": "student-1"}
+        self.processor.student_program_map = {"student-1": program_id}
+        self.processor.seasons_by_program = {
+            program_id: {"Season 02": "season02-id"}
+        }
+        self.processor.student_details_map = {"student-1": {
+            "username": "student-one",
+            "email": "student@example.test",
+            "first_name": "Student",
+            "last_name": "One",
+        }}
+        self.processor.EXTRA_TRACKS = StudentDataProcessor.EXTRA_TRACKS
+
+        student = {
+            "name": "student-one",
+            "season_progress": {
+                "Season 02 Backend Engineering": "68%",
+            },
+            "qwasar_project_observations": [],
+        }
+
+        output = StringIO()
+        with patch("data_processor.safe_upsert") as mock_upsert, redirect_stdout(output):
+            self.processor.update_season_progress([student])
+
+        mock_upsert.assert_not_called()
+        self.assertIn("[UNRECOGNIZED QWASAR SEASON]", output.getvalue())
+        self.assertIn("Season 02 Backend Engineering", output.getvalue())
+        self.assertIn("68%", output.getvalue())
+        self.assertNotIn("student_season_progress", output.getvalue())
 
     def test_one_failed_track_write_does_not_block_another(self):
         self.client.fail_slugs.add("season-02-ai-engineering")

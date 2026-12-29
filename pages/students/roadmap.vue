@@ -173,7 +173,7 @@ const getProgressValue = (progress: string | number | null): number => {
 
               <div class="pt-2 space-y-1">
                 <div class="flex items-center justify-between">
-                  <span class="text-muted">Season Progress:</span>
+                  <span class="text-muted">Qwasar Season Progress:</span>
                   <span class="font-medium">
                     {{ getProgressValue(season.progress_percentage) }}%
                   </span>
@@ -193,6 +193,12 @@ const getProgressValue = (progress: string | number | null): number => {
                 </span>
               </div>
             </div>
+
+            <!-- SIS-verified project completions are separate from Qwasar season progress. -->
+            <p class="text-xs text-muted">
+              Project counts show SIS-verified completions for your primary track.
+              Optional Qwasar tracks are listed separately under Extra Tracks.
+            </p>
 
             <!-- Projects Collapsible -->
             <UCollapsible class="pt-2">

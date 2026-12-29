@@ -1160,8 +1160,14 @@ class StudentDataProcessor:
         "bd715dd5-dc5a-414a-98f9-660274fd60e0",  # AI/ML
         "07bc935a-c743-4cab-b10c-a1d231eaf3e2",  # Software Engineering
     }
+    SOFTWARE_ENGINEERING_PROGRAM_ID = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
 
     EXTRA_TRACKS = {
+        "season-02-fullstack": {
+            "name": "Season 02 Fullstack",
+            "labels": {"season 2 fullstack", "season 02 fullstack"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
         "season-02-ai-engineering": {
             "name": "Season 2 AI Engineering",
             "labels": {"season 2 ai engineering", "season 02 ai engineering"},
@@ -1369,10 +1375,47 @@ class StudentDataProcessor:
 
                         # Progress by DB season name, from whatever Qwasar
                         # reported for this student.
-                        progress_by_season_name = {
-                            map_season_name_to_db(name): parse_progress(pct)
-                            for name, pct in filtered_season_progress.items()
-                        }
+                        progress_by_season_name = {}
+                        for raw_name, raw_percentage in filtered_season_progress.items():
+                            mapped_name = map_season_name_to_db(raw_name)
+                            if not mapped_name:
+                                continue
+                            parsed_percentage = parse_progress(raw_percentage)
+                            progress_by_season_name[mapped_name] = max(
+                                progress_by_season_name.get(mapped_name, 0.0),
+                                parsed_percentage,
+                            )
+
+                        # For Software Engineering, any chosen Season 02 track
+                        # reaching 75% qualifies the student to move to Season 03.
+                        # Track progress remains separately stored.
+                        if student_program_id == self.SOFTWARE_ENGINEERING_PROGRAM_ID:
+                            # Only the primary SE track and recognized optional
+                            # tracks eligible for SE count toward Season 03.
+                            eligible_season_02_labels = {
+                                "season 2 software engineer",
+                                "season 02 software engineer",
+                            }
+                            for track_slug, track_config in self.EXTRA_TRACKS.items():
+                                if not track_slug.startswith("season-02-"):
+                                    continue
+                                eligible_programs = track_config.get("eligible_programs")
+                                if eligible_programs is not None and student_program_id not in eligible_programs:
+                                    continue
+                                eligible_season_02_labels.update(track_config["labels"])
+
+                            season_02_track_progress = [
+                                parse_progress(raw_percentage)
+                                for raw_name, raw_percentage in season_progress.items()
+                                if " ".join(str(raw_name).casefold().split())
+                                in eligible_season_02_labels
+                            ]
+                            # Do not let an unrecognized Season 02 label
+                            # enter through the generic season-name mapper.
+                            progress_by_season_name["Season 02"] = max(
+                                season_02_track_progress,
+                                default=0.0,
+                            )
 
                         ordered_seasons = self.ordered_seasons_by_program.get(student_program_id, [])
 
@@ -1476,10 +1519,80 @@ class StudentDataProcessor:
                 print(f"Warning: No seasons found for program {student_program_id}")
                 continue
 
-            # Process primary-programme season progress only.
+            # Process primary-programme season progress only. Recognized optional
+            # tracks are persisted above in student_extra_track_progress and must
+            # never compete with or overwrite the student's primary season row.
             season_progress = student_data.get("season_progress", {})
             for season_name, progress_data in season_progress.items():
+                normalized_label = " ".join(str(season_name).casefold().split())
+                optional_track_slug = next(
+                    (slug for slug, config in self.EXTRA_TRACKS.items()
+                     if normalized_label in config["labels"]
+                     and (config["eligible_programs"] is None
+                          or student_program_id in config["eligible_programs"])
+                     and not (slug == "season-01-arc-02"
+                              and config["name"] in program_seasons)),
+                    None,
+                )
+                if optional_track_slug:
+                    continue
+
                 mapped_season_name = map_season_name_to_db(season_name)
+
+                # For SE, only the primary Software Engineer track and
+                # explicitly configured Season 02 extra tracks are eligible.
+                # Report other Qwasar Season 02 labels for catalogue review,
+                # but never let them enter primary progress or progression.
+                if (
+                    student_program_id == self.SOFTWARE_ENGINEERING_PROGRAM_ID
+                    and mapped_season_name == "Season 02"
+                ):
+                    eligible_season_02_labels = {
+                        "season 2 software engineer",
+                        "season 02 software engineer",
+                    }
+                    for track_slug, track_config in self.EXTRA_TRACKS.items():
+                        if not track_slug.startswith("season-02-"):
+                            continue
+                        eligible_programs = track_config.get("eligible_programs")
+                        if (
+                            eligible_programs is not None
+                            and student_program_id not in eligible_programs
+                        ):
+                            continue
+                        eligible_season_02_labels.update(track_config["labels"])
+
+                    if normalized_label not in eligible_season_02_labels:
+                        print(
+                            f"[UNRECOGNIZED QWASAR SEASON] student={username}; "
+                            f"season_label={season_name!r}; "
+                            f"reported_progress={progress_data!r}; "
+                            "excluded from primary Season 02 progress and "
+                            "the Season 03 progression gate. Review the SIS "
+                            "catalogue or Extra Tracks configuration."
+                        )
+                        continue
+
+
+                        eligible_programs = track_config.get("eligible_programs")
+                        if (
+                            eligible_programs is not None
+                            and student_program_id not in eligible_programs
+                        ):
+                            continue
+                        eligible_season_02_labels.update(track_config["labels"])
+
+                    if normalized_label not in eligible_season_02_labels:
+                        print(
+                            f"[UNRECOGNIZED QWASAR SEASON] student={username}; "
+                            f"season_label={season_name!r}; "
+                            f"reported_progress={progress_data!r}; "
+                            "excluded from primary Season 02 progress and "
+                            "the Season 03 progression gate. Review the SIS "
+                            "catalogue or Extra Tracks configuration."
+                        )
+                        continue
+
                 if not mapped_season_name:
                     continue
                 
