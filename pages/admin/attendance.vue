@@ -271,13 +271,29 @@ const programItems = [
   ...PROGRAM_OPTIONS,
 ]
 
+const visibleCohortStudents = computed(() =>
+  filterAdminAttendanceDisplayRows(students.value, {
+    hideGraduated: hideGraduated.value,
+    hideFinalYearProject: hideFinalYearProject.value,
+  }),
+)
+
 const cohortItems = computed(() => [
   { label: 'All Cohorts', value: 'all' },
-  ...getAdminAttendanceCohortOptions(students.value).map(cohort => ({
+  ...getAdminAttendanceCohortOptions(visibleCohortStudents.value).map(cohort => ({
     label: cohort,
     value: cohort,
   })),
 ])
+
+watch(cohortItems, (options) => {
+  if (
+    cohortFilter.value !== 'all'
+    && !options.some(option => option.value === cohortFilter.value)
+  ) {
+    cohortFilter.value = 'all'
+  }
+})
 </script>
 
 <template>
