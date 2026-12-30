@@ -4,6 +4,7 @@ import { isSeasonCompleted } from '~/server/utils/seasonCompletion'
 import {
   resolveSeason03TrackState,
   SOFTWARE_ENGINEERING_PROGRAM_ID,
+  AI_ML_PROGRAM_ID,
 } from '~/server/utils/season03Tracks'
 const SOFTWARE_ENGINEERING_SEASON_02_ID = '24bd0610-96bf-4ce9-8eb4-d8289d51a51b'
 const SOFTWARE_ENGINEERING_SEASON_02_PROJECT_NAMES = new Set([
@@ -54,6 +55,10 @@ export default defineEventHandler(async (event) => {
       studentData.program_id,
     )
     const primarySeason03Track = season03TrackState.primaryTrack
+    const isSeason03TrackProgram = [
+      SOFTWARE_ENGINEERING_PROGRAM_ID,
+      AI_ML_PROGRAM_ID,
+    ].includes(studentData.program_id)
 
     // Only return seasons scheduled for this student's cohort AND programme.
     const { data: cohortSeasons, error: seasonsError } = await client
@@ -128,7 +133,7 @@ export default defineEventHandler(async (event) => {
           // Season 03 shows only projects belonging to the student's primary
           // started track. With no recorded track, retain the season card empty.
           if (
-            studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
+            isSeason03TrackProgram &&
             season.seasons?.name === 'Season 03'
           ) {
             return Boolean(
@@ -146,20 +151,20 @@ export default defineEventHandler(async (event) => {
       const completedProjectCount = seasonProjects.filter(
         (project) => project.is_completed,
       ).length
-      const isSeason03SE = (
-        studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
+      const isSeason03TrackSeason = (
+        isSeason03TrackProgram &&
         season.seasons?.name === 'Season 03'
       )
-      const seasonProgressPercentage = isSeason03SE
+      const seasonProgressPercentage = isSeason03TrackSeason
         ? (primarySeason03Track?.progress_percentage ?? '0.00')
         : (progress?.progress_percentage ?? '0.00')
-      const seasonIsCompleted = isSeason03SE
+      const seasonIsCompleted = isSeason03TrackSeason
         ? isSeasonCompleted(seasonProgressPercentage, false)
         : isSeasonCompleted(progress?.progress_percentage, progress?.is_completed)
       const isCurrentSeason = Boolean(studentData.current_season_id) &&
         season.season_id === studentData.current_season_id
       const isInProgress = !seasonIsCompleted && (
-        isCurrentSeason || (isSeason03SE && Boolean(primarySeason03Track))
+        isCurrentSeason || (isSeason03TrackSeason && Boolean(primarySeason03Track))
       )
       const status = seasonIsCompleted
         ? 'Completed'
@@ -173,7 +178,7 @@ export default defineEventHandler(async (event) => {
         progress_percentage: seasonProgressPercentage,
         is_completed: seasonIsCompleted,
         status,
-        completion_date: isSeason03SE ? null : (progress?.completion_date || null),
+        completion_date: isSeason03TrackSeason ? null : (progress?.completion_date || null),
         projects: seasonProjects,
         completed_project_count: completedProjectCount,
         remaining_project_count: seasonProjects.length - completedProjectCount,

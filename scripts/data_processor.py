@@ -1196,12 +1196,37 @@ class StudentDataProcessor:
         "season-03-backend": {
             "name": "Season 03 Backend",
             "labels": {"season 03 backend"},
-            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+            "eligible_programs": AI_ENGINEERING_PROGRAM_IDS,
         },
         "season-03-fullstack-java": {
             "name": "Season 03 Fullstack Java",
             "labels": {"season 03 fullstack java"},
-            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+            "eligible_programs": AI_ENGINEERING_PROGRAM_IDS,
+        },
+        "season-03-data-science": {
+            "name": "Season 03 Data Science",
+            "labels": {"season 03 data science"},
+            "eligible_programs": {"bd715dd5-dc5a-414a-98f9-660274fd60e0"},
+        },
+        "season-03-machine-learning": {
+            "name": "Season 03 Machine Learning",
+            "labels": {"season 03 machine learning"},
+            "eligible_programs": {"bd715dd5-dc5a-414a-98f9-660274fd60e0"},
+        },
+        "season-03-agentic-ai": {
+            "name": "Season 03 Agentic AI",
+            "labels": {"season 03 agentic ai"},
+            "eligible_programs": {"bd715dd5-dc5a-414a-98f9-660274fd60e0"},
+        },
+        "season-03-ai-application-developer": {
+            "name": "Season 03 AI Application Developer",
+            "labels": {"season 03 ai application developer"},
+            "eligible_programs": {"bd715dd5-dc5a-414a-98f9-660274fd60e0"},
+        },
+        "season-03-ai-engineering": {
+            "name": "Season 03 AI Engineering",
+            "labels": {"season 03 ai engineering"},
+            "eligible_programs": {"bd715dd5-dc5a-414a-98f9-660274fd60e0"},
         },
     }
 

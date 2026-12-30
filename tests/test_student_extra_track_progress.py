@@ -212,15 +212,13 @@ class TestExtraTrackProgress(unittest.TestCase):
         self.assertEqual(updated_cpp["created_at"], original_created_at)
         self.assertEqual(updated_cpp["progress_percentage"], 10.0)
 
-    def test_season_03_tracks_are_not_recorded_for_other_programmes(self):
+    def test_software_engineering_language_tracks_are_not_recorded_for_ai_ml(self):
         student = {
             "name": "student-one",
             "season_progress": {
                 "Season 03 Software Engineer CPP": "0%",
                 "Season 03 Software Engineer Golang": "20%",
                 "Season 03 Software Engineer Rust": "30%",
-                "Season 03 Backend": "40%",
-                "Season 03 Fullstack Java": "50%",
             },
             "qwasar_project_observations": [],
         }
@@ -231,6 +229,59 @@ class TestExtraTrackProgress(unittest.TestCase):
 
         self.assertEqual(saved, 0)
         self.assertEqual(self.client.rows, {})
+
+    def test_ai_ml_season_03_tracks_are_captured_individually(self):
+        track_labels = {
+            "Season 03 Data Science": "10%",
+            "Season 03 Machine Learning": "20%",
+            "Season 03 Agentic AI": "30%",
+            "Season 03 AI Application Developer": "40%",
+            "Season 03 AI Engineering": "50%",
+            "Season 03 Backend": "60%",
+            "Season 03 Fullstack Java": "70%",
+        }
+        observations = [{
+            "track_slug": "season-03-machine-learning",
+            "project_slug": "visa-for-lisa",
+            "project_name": "Visa For Lisa",
+            "project_url": "https://qwasar.example/project",
+            "completion_status": "COMPLETED",
+        }]
+        student = {
+            "name": "student-one",
+            "season_progress": track_labels,
+            "qwasar_project_observations": observations,
+        }
+
+        saved = self.processor._capture_extra_track_progress(
+            student, "student-1", "bd715dd5-dc5a-414a-98f9-660274fd60e0", {}
+        )
+
+        expected_slugs = {
+            "season-03-data-science",
+            "season-03-machine-learning",
+            "season-03-agentic-ai",
+            "season-03-ai-application-developer",
+            "season-03-ai-engineering",
+            "season-03-backend",
+            "season-03-fullstack-java",
+        }
+        self.assertEqual(saved, 7)
+        self.assertEqual(
+            {slug for (_, slug) in self.client.rows},
+            expected_slugs,
+        )
+        ml_row = self.client.rows[("student-1", "season-03-machine-learning")]
+        self.assertEqual(ml_row["progress_percentage"], 20.0)
+        self.assertEqual(
+            ml_row["observed_projects"][0]["project_slug"],
+            "visa-for-lisa",
+        )
+        for slug in expected_slugs - {"season-03-machine-learning"}:
+            self.assertEqual(
+                self.client.rows[("student-1", slug)]["observed_projects"],
+                [],
+            )
 
     def test_season_03_track_cards_never_enter_primary_season_progress(self):
         program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
