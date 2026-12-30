@@ -1,18 +1,15 @@
 <script setup>
-import { CACHE_KEYS } from '~/composables/useCacheInvalidation';
 
 definePageMeta({
   layout: "custom",
   middleware: ["auth", "student-only"],
 });
 
-const nuxtApp = useNuxtApp();
-
-// Use cached fetch for roadmap data
+const roadmapRequestId = useId();
 const { data: roadmapData, status: roadmapStatus } = useFetch('/api/student/roadmap', {
-  key: CACHE_KEYS.STUDENT_ROADMAP,
-  getCachedData(key) {
-    return nuxtApp.payload.data[key] || nuxtApp.static.data[key]
+  key: `student-roadmap-${roadmapRequestId}`,
+  getCachedData() {
+    return undefined;
   }
 });
 

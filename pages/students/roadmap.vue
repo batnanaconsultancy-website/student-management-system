@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { CACHE_KEYS } from "~/composables/useCacheInvalidation";
 
 definePageMeta({
   layout: "custom",
@@ -37,17 +36,13 @@ interface RoadmapResponse {
   };
 }
 
-const nuxtApp = useNuxtApp();
-
+const roadmapRequestId = useId();
 const { data: roadmapData, status: roadmapStatus } = useFetch<RoadmapResponse>(
   "/api/student/roadmap",
   {
-    key: CACHE_KEYS.STUDENT_ROADMAP,
-    getCachedData(key) {
-      return (
-        (nuxtApp.payload.data[key] as RoadmapResponse | undefined) ||
-        (nuxtApp.static.data[key] as RoadmapResponse | undefined)
-      );
+    key: `student-roadmap-${roadmapRequestId}`,
+    getCachedData() {
+      return undefined;
     },
   },
 );
