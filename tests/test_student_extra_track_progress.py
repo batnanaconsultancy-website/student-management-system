@@ -18,13 +18,42 @@ class FakeUpsert:
     def execute(self):
         if self.row["track_slug"] in self.client.fail_slugs:
             raise RuntimeError("simulated row failure")
-        self.client.rows[(self.row["student_id"], self.row["track_slug"])] = self.row
-        return SimpleNamespace(data=[self.row])
+        key = (self.row["student_id"], self.row["track_slug"])
+        existing = self.client.rows.get(key, {})
+        saved = {**existing, **self.row}
+        saved.setdefault("created_at", "2026-01-01T00:00:00+00:00")
+        self.client.rows[key] = saved
+        return SimpleNamespace(data=[saved])
+
+
+class FakeSelect:
+    def __init__(self, client):
+        self.client = client
+        self.student_id = None
+
+    def select(self, columns):
+        assert columns == "track_slug,created_at"
+        return self
+
+    def eq(self, column, value):
+        assert column == "student_id"
+        self.student_id = value
+        return self
+
+    def execute(self):
+        return SimpleNamespace(data=[
+            {"track_slug": row["track_slug"], "created_at": row.get("created_at")}
+            for (student_id, _), row in self.client.rows.items()
+            if student_id == self.student_id
+        ])
 
 
 class FakeTable:
     def __init__(self, client):
         self.client = client
+
+    def select(self, columns):
+        return FakeSelect(self.client).select(columns)
 
     def upsert(self, row, on_conflict=None):
         assert on_conflict == "student_id,track_slug"
@@ -124,6 +153,112 @@ class TestExtraTrackProgress(unittest.TestCase):
         row = self.client.rows[("student-1", "season-02-fullstack")]
         self.assertEqual(row["progress_percentage"], 76.0)
         self.assertEqual(row["observed_projects"][0]["project_slug"], "js-quest01-fs")
+
+    def test_all_five_season_03_tracks_are_recorded_including_zero_percent(self):
+        program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
+        tracks = {
+            "Season 03 Software Engineer CPP": ("season-03-software-engineer-cpp", "0%"),
+            "Season 03 Software Engineer Golang": ("season-03-software-engineer-golang", "25%"),
+            "Season 03 Software Engineer Rust": ("season-03-software-engineer-rust", "40%"),
+            "Season 03 Backend": ("season-03-backend", "60%"),
+            "Season 03 Fullstack Java": ("season-03-fullstack-java", "80%"),
+        }
+        student = {
+            "name": "student-one",
+            "season_progress": {
+                label: percentage for label, (_, percentage) in tracks.items()
+            },
+            "qwasar_project_observations": [],
+        }
+
+        saved = self.processor._capture_extra_track_progress(
+            student, "student-1", program_id, {"Season 03": "season03-id"}
+        )
+
+        self.assertEqual(saved, 5)
+        self.assertEqual(len(self.client.rows), 5)
+        for label, (slug, _) in tracks.items():
+            self.assertIn(("student-1", slug), self.client.rows)
+            self.assertEqual(self.client.rows[("student-1", slug)]["raw_track_label"], label)
+        self.assertEqual(
+            self.client.rows[("student-1", "season-03-software-engineer-cpp")]["progress_percentage"],
+            0.0,
+        )
+
+    def test_first_seen_timestamp_is_preserved_and_new_tracks_share_scrape_time(self):
+        program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
+        student = {
+            "name": "student-one",
+            "season_progress": {
+                "Season 03 Software Engineer CPP": "0%",
+                "Season 03 Software Engineer Golang": "0%",
+            },
+            "qwasar_project_observations": [],
+        }
+
+        self.processor._capture_extra_track_progress(
+            student, "student-1", program_id, {"Season 03": "season03-id"}
+        )
+        cpp = self.client.rows[("student-1", "season-03-software-engineer-cpp")]
+        golang = self.client.rows[("student-1", "season-03-software-engineer-golang")]
+        self.assertEqual(cpp["created_at"], golang["created_at"])
+
+        original_created_at = cpp["created_at"]
+        student["season_progress"] = {"Season 03 Software Engineer CPP": "10%"}
+        self.processor._capture_extra_track_progress(
+            student, "student-1", program_id, {"Season 03": "season03-id"}
+        )
+        updated_cpp = self.client.rows[("student-1", "season-03-software-engineer-cpp")]
+        self.assertEqual(updated_cpp["created_at"], original_created_at)
+        self.assertEqual(updated_cpp["progress_percentage"], 10.0)
+
+    def test_season_03_tracks_are_not_recorded_for_other_programmes(self):
+        student = {
+            "name": "student-one",
+            "season_progress": {
+                "Season 03 Software Engineer CPP": "0%",
+                "Season 03 Software Engineer Golang": "20%",
+                "Season 03 Software Engineer Rust": "30%",
+                "Season 03 Backend": "40%",
+                "Season 03 Fullstack Java": "50%",
+            },
+            "qwasar_project_observations": [],
+        }
+
+        saved = self.processor._capture_extra_track_progress(
+            student, "student-1", "bd715dd5-dc5a-414a-98f9-660274fd60e0", {}
+        )
+
+        self.assertEqual(saved, 0)
+        self.assertEqual(self.client.rows, {})
+
+    def test_season_03_track_cards_never_enter_primary_season_progress(self):
+        program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"
+        self.processor.student_id_map = {"student-one": "student-1"}
+        self.processor.student_program_map = {"student-1": program_id}
+        self.processor.seasons_by_program = {
+            program_id: {"Season 03": "season03-id"}
+        }
+        student = {
+            "name": "student-one",
+            "season_progress": {
+                "Season 03 Software Engineer CPP": "0%",
+                "Season 03 Software Engineer Golang": "20%",
+                "Season 03 Software Engineer Rust": "30%",
+                "Season 03 Backend": "40%",
+                "Season 03 Fullstack Java": "50%",
+            },
+            "qwasar_project_observations": [],
+        }
+
+        with patch("data_processor.safe_upsert") as mock_upsert:
+            self.processor.update_season_progress([student])
+
+        mock_upsert.assert_not_called()
+        self.assertEqual(len(self.client.rows), 5)
+        self.assertTrue(all(
+            key[1].startswith("season-03-") for key in self.client.rows
+        ))
 
     def _infer_season_02_current_season(self, season_02_progress):
         program_id = "07bc935a-c743-4cab-b10c-a1d231eaf3e2"

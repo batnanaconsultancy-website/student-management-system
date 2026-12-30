@@ -1178,6 +1178,31 @@ class StudentDataProcessor:
             "labels": {"season 01 arc 02", "season 1 arc 2"},
             "eligible_programs": None,  # Extra only when absent from primary programme.
         },
+        "season-03-software-engineer-cpp": {
+            "name": "Season 03 Software Engineer CPP",
+            "labels": {"season 03 software engineer cpp"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
+        "season-03-software-engineer-golang": {
+            "name": "Season 03 Software Engineer Golang",
+            "labels": {"season 03 software engineer golang"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
+        "season-03-software-engineer-rust": {
+            "name": "Season 03 Software Engineer Rust",
+            "labels": {"season 03 software engineer rust"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
+        "season-03-backend": {
+            "name": "Season 03 Backend",
+            "labels": {"season 03 backend"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
+        "season-03-fullstack-java": {
+            "name": "Season 03 Fullstack Java",
+            "labels": {"season 03 fullstack java"},
+            "eligible_programs": {SOFTWARE_ENGINEERING_PROGRAM_ID},
+        },
     }
 
     def _capture_extra_track_progress(self, student_data, student_id, program_id, program_seasons):
@@ -1187,6 +1212,25 @@ class StudentDataProcessor:
         details = self.student_details_map.get(student_id, {})
         now = datetime.now().isoformat()
         saved = 0
+
+        try:
+            existing_response = (
+                self.supabase.from_("student_extra_track_progress")
+                .select("track_slug,created_at")
+                .eq("student_id", student_id)
+                .execute()
+            )
+            existing_created_at = {
+                row["track_slug"]: row.get("created_at")
+                for row in (existing_response.data or [])
+                if row.get("track_slug")
+            }
+        except Exception as exc:
+            print(
+                f"[EXTRA TRACK] Could not read existing first-seen timestamps "
+                f"for {student_data.get('name')}; skipping track capture: {exc}"
+            )
+            return 0
 
         for raw_label, progress_data in season_progress.items():
             normalized = " ".join(str(raw_label).casefold().split())
@@ -1243,6 +1287,7 @@ class StudentDataProcessor:
                 "raw_track_label": str(raw_label),
                 "progress_percentage": percentage,
                 "observed_projects": projects,
+                "created_at": existing_created_at.get(track_slug) or now,
                 "scraped_at": now,
                 "updated_at": now,
             }
@@ -1573,25 +1618,6 @@ class StudentDataProcessor:
                         )
                         continue
 
-
-                        eligible_programs = track_config.get("eligible_programs")
-                        if (
-                            eligible_programs is not None
-                            and student_program_id not in eligible_programs
-                        ):
-                            continue
-                        eligible_season_02_labels.update(track_config["labels"])
-
-                    if normalized_label not in eligible_season_02_labels:
-                        print(
-                            f"[UNRECOGNIZED QWASAR SEASON] student={username}; "
-                            f"season_label={season_name!r}; "
-                            f"reported_progress={progress_data!r}; "
-                            "excluded from primary Season 02 progress and "
-                            "the Season 03 progression gate. Review the SIS "
-                            "catalogue or Extra Tracks configuration."
-                        )
-                        continue
 
                 if not mapped_season_name:
                     continue

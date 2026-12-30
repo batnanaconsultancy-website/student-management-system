@@ -28,6 +28,12 @@ interface RoadmapSeason {
 
 interface RoadmapResponse {
   data: RoadmapSeason[];
+  is_software_engineering: boolean;
+  season03_track: {
+    primary_track_slug: string | null;
+    primary_track_name: string | null;
+    order_ambiguous: boolean;
+  };
 }
 
 const nuxtApp = useNuxtApp();
@@ -153,6 +159,41 @@ const getProgressValue = (progress: string | number | null): number => {
               {{ season.name }}
             </h3>
 
+            <div
+              v-if="season.name === 'Season 03' && roadmapData?.is_software_engineering"
+              class="space-y-2 rounded-lg border border-default p-3"
+            >
+              <p
+                v-if="roadmapData?.season03_track?.primary_track_name"
+                class="text-sm text-highlighted"
+              >
+                {{ roadmapData.season03_track.primary_track_name }}
+              </p>
+
+              <p
+                v-else-if="roadmapData?.season03_track?.order_ambiguous"
+                class="text-sm text-muted"
+              >
+                Multiple Season 03 course cards were first detected in the same
+                scrape. SIS cannot determine which was enrolled first, so no
+                primary track has been assigned. All detected courses remain
+                visible under Extra Tracks.
+              </p>
+
+              <p v-else class="text-sm text-muted">
+                No Season 03 Qwasar track enrolment is recorded yet.
+                A course card at 0% progress counts as an enrolment.
+              </p>
+
+              <p
+                v-if="roadmapData?.season03_track?.primary_track_name"
+                class="text-xs text-muted"
+              >
+                The first Season 03 course detected by SIS is your primary track.
+                Other detected Season 03 courses appear under Extra Tracks.
+              </p>
+            </div>
+
             <!-- Dates -->
             <div class="space-y-2 text-sm">
               <div class="flex items-center justify-between">
@@ -173,7 +214,9 @@ const getProgressValue = (progress: string | number | null): number => {
 
               <div class="pt-2 space-y-1">
                 <div class="flex items-center justify-between">
-                  <span class="text-muted">Qwasar Season Progress:</span>
+                  <span class="text-muted">
+                      {{ season.name === 'Season 03' && roadmapData?.is_software_engineering ? 'Primary Track Progress:' : 'Qwasar Season Progress:' }}
+                    </span>
                   <span class="font-medium">
                     {{ getProgressValue(season.progress_percentage) }}%
                   </span>

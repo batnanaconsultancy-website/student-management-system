@@ -1,8 +1,10 @@
 import { serverSupabaseClient } from '#supabase/server'
 import { resolveStudentViewContext } from '~/server/utils/studentView'
 import { isSeasonCompleted } from '~/server/utils/seasonCompletion'
-
-const SOFTWARE_ENGINEERING_PROGRAM_ID = '07bc935a-c743-4cab-b10c-a1d231eaf3e2'
+import {
+  resolveSeason03TrackState,
+  SOFTWARE_ENGINEERING_PROGRAM_ID,
+} from '~/server/utils/season03Tracks'
 const SOFTWARE_ENGINEERING_SEASON_02_ID = '24bd0610-96bf-4ce9-8eb4-d8289d51a51b'
 const SOFTWARE_ENGINEERING_SEASON_02_PROJECT_NAMES = new Set([
   'My Allocine Se',
@@ -46,11 +48,12 @@ export default defineEventHandler(async (event) => {
       })
     }
 
-    // Identify the student's Season 03 Software Engineering track, if applicable.
-    const season03Progress = (progressData || []).find((progress) =>
-      progress.seasons?.name?.match(/^Season 03 Software Engineer/),
+    const season03TrackState = await resolveSeason03TrackState(
+      client,
+      studentData.id,
+      studentData.program_id,
     )
-    const studentSeason03Track = season03Progress?.seasons?.name
+    const primarySeason03Track = season03TrackState.primaryTrack
 
     // Only return seasons scheduled for this student's cohort AND programme.
     const { data: cohortSeasons, error: seasonsError } = await client
@@ -103,19 +106,9 @@ export default defineEventHandler(async (event) => {
       (completedProjectsData || []).map((completion) => completion.project_id),
     )
 
-    // Preserve the existing Season 03 specialization filtering.
-    const filteredSeasons = (cohortSeasons || []).filter((season) => {
-      const seasonName = season.seasons?.name
-      const isSeason03SE = seasonName?.match(/^Season 03 Software Engineer/)
-
-      if (isSeason03SE) {
-        return studentSeason03Track && seasonName === studentSeason03Track
-      }
-
-      return true
-    })
-
-    const seasons = filteredSeasons.map((season) => {
+    // SIS has one scheduled Season 03 record. Track selection filters its
+    // projects, not the season schedule itself.
+    const seasons = (cohortSeasons || []).map((season) => {
       const progress = (progressData || []).find(
         (item) => item.season_id === season.season_id,
       )
@@ -124,13 +117,23 @@ export default defineEventHandler(async (event) => {
         .filter((project) => {
           if (project.season_id !== season.season_id) return false
 
-          // Season 02 SE is the primary roadmap track. Fullstack remains
-          // visible separately under Extra Tracks.
+          // Season 02 SE keeps its existing primary project allowlist.
           if (
             studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
             season.season_id === SOFTWARE_ENGINEERING_SEASON_02_ID
           ) {
             return SOFTWARE_ENGINEERING_SEASON_02_PROJECT_NAMES.has(project.name)
+          }
+
+          // Season 03 shows only projects belonging to the student's primary
+          // started track. With no recorded track, retain the season card empty.
+          if (
+            studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
+            season.seasons?.name === 'Season 03'
+          ) {
+            return Boolean(
+              primarySeason03Track?.projectNames.includes(project.name),
+            )
           }
 
           return true
@@ -143,23 +146,39 @@ export default defineEventHandler(async (event) => {
       const completedProjectCount = seasonProjects.filter(
         (project) => project.is_completed,
       ).length
+      const isSeason03SE = (
+        studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID &&
+        season.seasons?.name === 'Season 03'
+      )
+      const seasonProgressPercentage = isSeason03SE
+        ? (primarySeason03Track?.progress_percentage ?? '0.00')
+        : (progress?.progress_percentage ?? '0.00')
+      const seasonIsCompleted = isSeason03SE
+        ? isSeasonCompleted(seasonProgressPercentage, false)
+        : isSeasonCompleted(progress?.progress_percentage, progress?.is_completed)
 
       return {
         ...season,
         name: season.seasons?.name || 'Season',
-        progress_percentage: progress?.progress_percentage ?? '0.00',
-        is_completed: isSeasonCompleted(
-          progress?.progress_percentage,
-          progress?.is_completed,
-        ),
-        completion_date: progress?.completion_date || null,
+        progress_percentage: seasonProgressPercentage,
+        is_completed: seasonIsCompleted,
+        completion_date: isSeason03SE ? null : (progress?.completion_date || null),
         projects: seasonProjects,
         completed_project_count: completedProjectCount,
         remaining_project_count: seasonProjects.length - completedProjectCount,
       }
     })
 
-    return { data: seasons }
+    return {
+      data: seasons,
+      is_student_view: context.isStudentView === true,
+      is_software_engineering: studentData.program_id === SOFTWARE_ENGINEERING_PROGRAM_ID,
+      season03_track: {
+        primary_track_slug: primarySeason03Track?.slug || null,
+        primary_track_name: primarySeason03Track?.name || null,
+        order_ambiguous: season03TrackState.orderAmbiguous,
+      },
+    }
   } catch (err) {
     console.error('Student roadmap handler error:', err)
     throw createError({

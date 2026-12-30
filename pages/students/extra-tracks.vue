@@ -1,7 +1,11 @@
 <script setup lang="ts">
+import { CACHE_KEYS } from "~/composables/useCacheInvalidation";
+
 definePageMeta({ layout: "custom", middleware: ["auth", "student-only"] })
 
-const { data, status } = useFetch("/api/student/duplicate-tracks")
+const { data, status } = useFetch("/api/student/duplicate-tracks", {
+  key: CACHE_KEYS.STUDENT_EXTRA_TRACKS,
+})
 const duplicateRows = computed(() => data.value?.data || [])
 const extraTracks = computed(() => data.value?.extra_tracks || [])
 const loading = computed(() => status.value === "pending")
@@ -36,7 +40,9 @@ function formatDate(value: string) {
                   <p class="text-xs text-muted">Qwasar label: {{ track.raw_track_label }}</p>
                 </div>
                 <div class="text-right">
-                  <UBadge color="info" variant="subtle">{{ track.progress_percentage }}%</UBadge>
+                  <UBadge color="info" variant="subtle">
+                    {{ track.progress_percentage == null ? "Progress unavailable" : `${track.progress_percentage}%` }}
+                  </UBadge>
                   <p class="text-xs text-muted mt-2">{{ formatDate(track.scraped_at) }}</p>
                 </div>
               </div>

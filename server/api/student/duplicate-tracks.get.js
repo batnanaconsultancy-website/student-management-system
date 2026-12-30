@@ -4,6 +4,7 @@
 import { createError } from 'h3'
 import { serverSupabaseClient } from '#supabase/server'
 import { resolveStudentViewContext } from '~/server/utils/studentView'
+import { resolveSeason03TrackState } from '~/server/utils/season03Tracks'
 
 export default defineEventHandler(async (event) => {
   const authenticatedClient = await serverSupabaseClient(event)
@@ -29,5 +30,26 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 500, statusMessage: extraTrackError.message })
   }
 
-  return { data: data || [], extra_tracks: extraTracks || [] }
+  const season03TrackState = await resolveSeason03TrackState(
+    supabase,
+    student.id,
+    student.program_id,
+  )
+  const primarySeason03Slug = season03TrackState.primaryTrack?.slug
+
+  const visibleExtraTracks = (extraTracks || []).filter((track) => (
+    !track.track_slug.startsWith('season-03-') ||
+    track.track_slug !== primarySeason03Slug
+  ))
+
+  return {
+    data: data || [],
+    extra_tracks: visibleExtraTracks,
+    season03_primary_track: season03TrackState.primaryTrack
+      ? {
+          slug: season03TrackState.primaryTrack.slug,
+          name: season03TrackState.primaryTrack.name,
+        }
+      : null,
+  }
 })

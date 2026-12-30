@@ -75,6 +75,7 @@ export const CACHE_KEYS = {
   // Student portal data (keyed by email for current user)
   STUDENT_DASHBOARD: 'student-dashboard',
   STUDENT_ROADMAP: 'student-roadmap',
+  STUDENT_EXTRA_TRACKS: 'student-extra-tracks',
   STUDENT_SEASON_PROGRESS: 'student-season-progress',
   STUDENT_CALENDAR_TODAY: 'student-calendar-today',
   STUDENT_CALENDAR_WEEK: 'student-calendar-week',
