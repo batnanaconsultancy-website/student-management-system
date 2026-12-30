@@ -2,6 +2,7 @@
   import { computed, ref } from "vue";
   import NotificationBell from "~/components/admin/NotificationBell.vue";
   import { CACHE_KEYS } from '~/composables/useCacheInvalidation';
+  import { filterAdminAttendanceDisplayRows } from '~/utils/adminAttendanceCohorts.js';
 
   // Page that cannot be accessed without authentication and has logic to log-out a user.
   definePageMeta({
@@ -172,11 +173,15 @@
     return res?.data?.value ?? res?.data ?? res ?? null;
   });
 
-  // Process students data for the table
+  const hideGraduated = ref(true);
+  const hideFinalYearProject = ref(true);
+
+  // Process all students and retain cohort IDs for shared cohort classification.
   const data = computed(() => {
     const students = studentsData.value?.data || [];
     return students.map((s) => ({
       id: s.id,
+      cohort_id: s.cohort_id,
       status: s.status || "Unknown",
       name: `${s.first_name} ${s.last_name}`,
       email: s.email,
@@ -190,12 +195,17 @@
     }));
   });
 
-  // Filter to only include active students for stats
-  const activeStudents = computed(() => {
-    return data.value.filter(student =>
-      student.accountStatus === 'Active'
-    );
-  });
+  // Keep the full dataset for administrative actions; filter dashboard display and stats.
+  const visibleStudents = computed(() =>
+    filterAdminAttendanceDisplayRows(data.value, {
+      hideGraduated: hideGraduated.value,
+      hideFinalYearProject: hideFinalYearProject.value,
+    })
+  );
+
+  const activeStudents = computed(() =>
+    visibleStudents.value.filter(student => student.accountStatus === 'Active')
+  );
 
   // Scraper health — last run time + stale warning
   const { data: scraperHealth } = useFetch('/api/scraper-health')
@@ -359,6 +369,17 @@
               </div>
             </section>
 
+            <div class="flex flex-wrap items-center gap-x-6 gap-y-3">
+              <label class="inline-flex items-center gap-2 text-sm">
+                <input v-model="hideGraduated" type="checkbox" class="rounded border-default text-primary focus:ring-primary">
+                <span>Hide Graduated</span>
+              </label>
+              <label class="inline-flex items-center gap-2 text-sm">
+                <input v-model="hideFinalYearProject" type="checkbox" class="rounded border-default text-primary focus:ring-primary">
+                <span>Hide Final Year Project</span>
+              </label>
+            </div>
+
             <UPageGrid class="lg:grid-cols-4 gap-4 sm:gap-6 lg:gap-px">
               <StudentStatCard
                 title="STUDENTS"
@@ -414,7 +435,7 @@
             </div>
 
             <StudentsTable
-              :data="data"
+              :data="visibleStudents"
               :loading="loading"
               @refresh-data="fetchStudents"
             />

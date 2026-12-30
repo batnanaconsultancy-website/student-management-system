@@ -13,6 +13,7 @@ export default defineEventHandler(async (event) => {
       account_status,
       student_class,
       username,
+      cohort_id,
       cohorts(name),
       programs(name),
       points_assigned,
