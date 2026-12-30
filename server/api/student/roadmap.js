@@ -156,12 +156,23 @@ export default defineEventHandler(async (event) => {
       const seasonIsCompleted = isSeason03SE
         ? isSeasonCompleted(seasonProgressPercentage, false)
         : isSeasonCompleted(progress?.progress_percentage, progress?.is_completed)
+      const isCurrentSeason = Boolean(studentData.current_season_id) &&
+        season.season_id === studentData.current_season_id
+      const isInProgress = !seasonIsCompleted && (
+        isCurrentSeason || (isSeason03SE && Boolean(primarySeason03Track))
+      )
+      const status = seasonIsCompleted
+        ? 'Completed'
+        : isInProgress
+          ? 'In Progress'
+          : 'Not Started'
 
       return {
         ...season,
         name: season.seasons?.name || 'Season',
         progress_percentage: seasonProgressPercentage,
         is_completed: seasonIsCompleted,
+        status,
         completion_date: isSeason03SE ? null : (progress?.completion_date || null),
         projects: seasonProjects,
         completed_project_count: completedProjectCount,

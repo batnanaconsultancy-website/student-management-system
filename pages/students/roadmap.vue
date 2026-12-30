@@ -18,6 +18,7 @@ interface RoadmapSeason {
   start_date: string;
   end_date: string;
   is_completed: boolean;
+  status: 'Completed' | 'In Progress' | 'Not Started';
   completion_date: string | null;
   progress_percentage: string | number | null;
   description: string | null;
@@ -134,7 +135,7 @@ const getProgressValue = (progress: string | number | null): number => {
               ]"
             >
               <UBadge
-                v-if="season.is_completed"
+                v-if="season.status === 'Completed'"
                 variant="solid"
                 color="neutral"
                 size="sm"
@@ -143,11 +144,20 @@ const getProgressValue = (progress: string | number | null): number => {
               />
 
               <UBadge
-                v-else
+                v-else-if="season.status === 'In Progress'"
                 variant="solid"
                 color="neutral"
                 size="sm"
                 label="In Progress"
+                class="m-2"
+              />
+
+              <UBadge
+                v-else
+                variant="outline"
+                color="neutral"
+                size="sm"
+                label="Not Started"
                 class="m-2"
               />
             </div>
